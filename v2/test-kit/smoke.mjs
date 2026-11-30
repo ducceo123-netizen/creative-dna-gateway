@@ -3,7 +3,7 @@
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
 import {randomBytes} from 'node:crypto';
-import {argumentsFor,privateToken,reportWriter,createClient,sha256,BASELINE_COMMIT,healthPolicy,smokeIdempotencyKey,safeFailure,setupFailure} from './common.mjs';
+import {argumentsFor,privateToken,reportWriter,createClient,sha256,BASELINE_COMMIT,healthPolicy,smokeIdempotencyKey,safeFailure,setupFailure,expandStageContextWire} from './common.mjs';
 async function main(){
  const args=argumentsFor(['origin','auth-mode','token-file','output','source-commit']);const authMode=args['auth-mode'],token=authMode==='bearer'?privateToken(args['token-file']):null;
  const save=reportWriter(args.output,args['token-file']?[args['token-file']]:[]),checks={},operations=[];
@@ -31,10 +31,9 @@ async function main(){
   const full=await tool('onepage_get_full_context',{jobId:job.jobId});assert.equal(full.snapshotHash,job.canonicalHash);assert.equal(full.packet.execution.length,23);assert.deepEqual(full.packet.execution,auditState.canonicalSteps);checks.canonical={executionSteps:23,snapshotHash:full.snapshotHash,receiptIssued:true,fullFallback:true};
   const fullStage=await tool('onepage_get_stage_context',{jobId:job.jobId,detail:'full'});
   assert.equal(fullStage.storageRevision,context.storageRevision);assert.equal(context.receipt.coverageRef,'#/coverage');
-  const {coverageRef,...receipt}=context.receipt;
-  assert.deepEqual({...context,receipt:{...receipt,requiredRuleIds:context.coverage.requiredRuleIds,ruleHashes:context.coverage.ruleHashes}},fullStage);
+  assert.deepEqual(expandStageContextWire(context),fullStage);
   assert.equal(auditState.context.loaded,true);assert.equal(auditState.context.bundleHash,context.receipt.bundleHash);
-  checks.optimization={sameResponseCoverageRoundtrip:true,repeatedContextNoWrite:true,compactStageBytes:Buffer.byteLength(JSON.stringify(context)),fullStageBytes:Buffer.byteLength(JSON.stringify(fullStage)),fullStateFallback:true,allRulesVisible:true};
+  checks.optimization={sameResponseCoverageRoundtrip:true,sameResponseValueAliases:context.receipt.valueAliases?.entries.length||0,exactFullContextRoundtrip:true,repeatedContextNoWrite:true,compactStageBytes:Buffer.byteLength(JSON.stringify(context)),fullStageBytes:Buffer.byteLength(JSON.stringify(fullStage)),fullStateFallback:true,allRulesVisible:true};
   const paths=['/resolved/brand','job:plan','job:references','job:inspections'];
   const batch=await tool('onepage_get_rule_or_evidence',{jobId:job.jobId,paths});
   assert.deepEqual(batch.entries,[{path:paths[0],value:'pawfecthouse'},{path:paths[1],value:null},{path:paths[2],value:[]},{path:paths[3],value:[]}]);

@@ -19,7 +19,7 @@ export async function benchmarkOptimization(packet:Packet){
  const stages=['init','research','references','content','allocation','materials','qc','mapping','review','packaging'].map(stage=>{
   const original=stageContext(snapshot,stage,{templateMode:'gtk'}),compact=compactStageContext(original);
   assert.deepEqual(expandStageContext(compact),original);
-  assert.deepEqual(compact.data,original.data);assert.deepEqual(compact.templateContextRecords,original.templateContextRecords);
+  assert.deepEqual(compact.data,original.data);assert.deepEqual(expandStageContext(compact).templateContextRecords,original.templateContextRecords);
   return {stage,...sizes(original,compact),ruleCount:original.coverage.requiredRuleIds.length,fullRulesUnchanged:true,losslessRoundtrip:true};
  });
  assert.deepEqual(fullContext(snapshot),packet);

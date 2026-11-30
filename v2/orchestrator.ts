@@ -10,11 +10,16 @@ import { preflightAsset } from '../uid-asset-preflight.ts';
 import { evaluateOnepageBannerQc } from '../supabase/functions/_shared/onepage-banner-qc.ts';
 import { evaluateOnepagePhysicalQc } from '../supabase/functions/_shared/onepage-physical-qc.ts';
 import { evaluateOnepageCreativeQc } from '../supabase/functions/_shared/onepage-creative-qc.ts';
-import { evaluateOnepageContentPlan } from '../supabase/functions/_shared/onepage-content-plan.ts';
+import { evaluateOnepageContentPlan } from './source-content-plan.ts';
 import { validateOnepageUiCopy } from '../supabase/functions/_shared/onepage-ui-content.ts';
 import { evaluateOnepageProductTypeScope } from '../supabase/functions/_shared/onepage-product-type-scope.ts';
-import { validateCompileInput } from './compiler.ts';
+import { validateCompileInput, assessForJob } from './compiler.ts';
+import type { CompiledJob, CompileAssessment } from './compiler.ts';
+import { assertSourceState, sourceIssues, type SourceState } from './source-state.ts';
+import { activeContentApprovalPolicy } from './source-research.ts';
+import { EXECUTION_MODES, scopeFinished, assertExecutionScope, continuation } from './execution-policy.ts';
 import { renderOnepage, packageOnepage, createPreviewBundle, validateAssetBytes, type DeliveryInput, type RenderedOnepage } from './delivery.ts';
+import { readStoredZip } from './delivery-zip.ts';
 
 export type MaybePromise<T> = T | Promise<T>;
 export interface JobStore {
@@ -36,6 +41,7 @@ export interface OrchestratorOptions {
   store:JobStore;
   artifacts:ArtifactStore;
   compile:(input:CompileInput)=>Promise<Packet>;
+  compileJob?:(input:CompileInput,previousSource?:SourceState|null)=>Promise<CompiledJob>;
   baselineCommit:string;
   sourceUrl?:string;
   render?:typeof renderOnepage;
@@ -44,7 +50,7 @@ export interface OrchestratorOptions {
 const text=z.string().trim().min(1).max(4000);
 const sha=z.string().regex(/^[a-f0-9]{64}$/);
 const timestamp=z.string().datetime();
-export const StartSchema=z.object({brand:z.enum(['pawfecthouse','giftsoul','soulprise']),brief:text,sourceUrl:z.string().url().max(2000).optional(),productLine:z.string().trim().min(1).max(160).optional(),sourceType:z.enum(['product','collection','auto']).default('auto'),idempotencyKey:z.string().min(1).max(150),contentReviewRequired:z.boolean().default(false),lockedCopy:z.record(z.string(),z.string().max(4000)).optional(),capabilities:z.object({artifactTransfer:z.boolean(),imageInspection:z.boolean(),videoPlayback:z.boolean().default(false)})});
+export const StartSchema=z.object({brand:z.enum(['pawfecthouse','giftsoul','soulprise']),brief:text,sourceUrl:z.string().url().max(2000).optional(),productLine:z.string().trim().min(1).max(160).optional(),sourceType:z.enum(['product','collection','auto']).default('auto'),idempotencyKey:z.string().min(1).max(150),contentReviewRequired:z.boolean().default(false),executionMode:z.enum(EXECUTION_MODES).optional(),lockedCopy:z.record(z.string(),z.string().max(4000)).optional(),capabilities:z.object({artifactTransfer:z.boolean(),imageInspection:z.boolean(),videoPlayback:z.boolean().default(false)})});
 export const InspectionSchema=z.object({id:text,sourceId:text,itemId:text,artifactHash:sha,method:z.enum(['host_pixels','human_pixels','video_playback']),observations:text,inspectedAt:timestamp,audioCoverage:z.enum(['inspected','verified_no_audio','uninspected']).optional()});
 export const ReferenceSchema=z.object({id:text,kind:z.enum(['clipo','human_realism','eo']),status:z.enum(['inspected','unavailable','not_found','not_applicable']),sourceUrl:z.string().url().optional(),artifactHash:sha.optional(),observations:text,permission:text,observedAt:timestamp,required:z.boolean().default(false),brand:z.enum(['pawfecthouse','giftsoul','soulprise']).optional(),role:z.enum(['icon','banner','human_pose','quality_reference']).optional(),originPageUrl:z.string().url().optional()});
 export const ProductTypeScopeSchema=z.object({
@@ -60,7 +66,7 @@ export type Plan=z.infer<typeof PlanSchema>;
 export type Qc=z.infer<typeof QcSchema>&{reviewer:string;attestation:'HOST_OR_HUMAN_REPORTED_NOT_SERVER_VISION';snapshotHash:string};
 type Asset={sha256:string;width:number;height:number;format:string;planHash:string;contentRevision:number};
 type Approval={kind:'content'|'final'|'package';inputHash:string;reviewer:string;approvedAt:string};
-export type OnepageJob=StoredJob&{schemaVersion:'uid-brands-v2.job/1';input:z.infer<typeof StartSchema>;snapshot:CanonicalSnapshot;contentRevision:number;stepIndex:number;completed:string[];state:'READY'|'BLOCKED'|'RETRYABLE'|'CANCELLED'|'COMPLETE';blockers:string[];coverage:Record<string,CoverageReceipt>;research?:Record<string,any>;researchHash?:string;productTypeScope?:z.infer<typeof ProductTypeScopeSchema>;inspections:Inspection[];references:Reference[];plan?:Plan;planHash?:string;assets:Record<string,Asset>;qc:Record<string,Qc>;approvals:Approval[];render?:any;delivery?:any;retryCount:number};
+export type OnepageJob=StoredJob&{schemaVersion:'uid-brands-v2.job/1';input:z.infer<typeof StartSchema>;snapshot:CanonicalSnapshot;source?:SourceState|null;assessment?:CompileAssessment;sourceRetryCount?:number;contentRevision:number;stepIndex:number;completed:string[];state:'READY'|'BLOCKED'|'RETRYABLE'|'CANCELLED'|'COMPLETE';blockers:string[];coverage:Record<string,CoverageReceipt>;research?:Record<string,any>;researchHash?:string;productTypeScope?:z.infer<typeof ProductTypeScopeSchema>;inspections:Inspection[];references:Reference[];plan?:Plan;planHash?:string;assets:Record<string,Asset>;qc:Record<string,Qc>;approvals:Approval[];render?:any;delivery?:any;retryCount:number};
 const EXTRAS=['OVERALL_QC','REVIEW','PACKAGE','COMPLETE'];
 const equal=(a:unknown,b:unknown)=>hash(a)===hash(b);
 const allHashes=(v:string[])=>[...new Set(v)].sort();
@@ -75,8 +81,12 @@ const normalizedType=(value:string)=>value.normalize('NFKC').trim().replace(/\s+
 /** The unchanged evaluator checks the exact Shopify field. Page/source authenticity
  * remains an explicit host/human research-QC responsibility, never a server scan claim.
  */
-function namedProductScope(input:z.infer<typeof StartSchema>,research?:Record<string,any>,scope?:z.infer<typeof ProductTypeScopeSchema>){
+function namedProductScope(input:z.infer<typeof StartSchema>,research?:Record<string,any>,scope?:z.infer<typeof ProductTypeScopeSchema>,source?:SourceState|null){
   if(input.sourceUrl||!input.productLine)return {issues:[] as string[],sourceUrl:input.sourceUrl,sourceType:input.sourceType,evaluation:null};
+  if(source){
+    const issues=sourceIssues(source,input,research);
+    return {issues,sourceUrl:issues.length?undefined:source.resolution.source_url??undefined,sourceType:'collection' as const,evaluation:{status:source.resolution.status,sourceVerifiedByServer:source.resolution.status==='RESOLVED'&&source.resolution.source_verified_by_server===true,scopeHash:source.scopeHash,matchedCount:source.resolution.matched_count}};
+  }
   if(!scope)return {issues:['EXACT_PRODUCT_TYPE_SCOPE_REPORT_REQUIRED'],sourceUrl:undefined,sourceType:undefined,evaluation:null};
   const evaluation=evaluateOnepageProductTypeScope(scope.report),issues=[...evaluation.issues];
   if(scope.report.brand!==input.brand||normalizedType(scope.report.requested_product_type)!==normalizedType(input.productLine))issues.push('PRODUCT_TYPE_BRIEF_MISMATCH');
@@ -109,7 +119,8 @@ export class OnepageOrchestrator {
     const step=currentStep(j),templateMode=j.plan?.mode??null;
     let stage:ReturnType<typeof contextStage>|null=null;
     try{stage=contextStage(step);}catch{/* Unknown future steps remain visible and blocked. */}
-    const metadata={stage,snapshotHash:j.snapshot.hash,templateMode,bundleHash:null as string|null,loaded:false};
+    const assessment=this.jobAssessment(j);
+    const metadata={stage,snapshotHash:j.snapshot.hash,templateMode,bundleHash:null as string|null,loaded:false,...(j.assessment?{sourceScopeHash:j.source?.scopeHash??null,assessmentHash:contentHash({...assessment,sourceHash:null})}:{})};
     const persisted=j.coverage[step];
     if(!stage||!persisted||persisted.snapshotHash!==j.snapshot.hash||persisted.stage!==stage||persisted.templateMode!==templateMode)return metadata;
     try{
@@ -119,29 +130,57 @@ export class OnepageOrchestrator {
     return metadata;
   }
   private async read(owner:string,id:string){return await this.options.store.read(owner,id) as OnepageJob;}
+  private jobAssessment(j:OnepageJob):Record<string,any>{
+    if(!j.assessment)return j.snapshot.packet;
+    if(j.source)assertSourceState(j.source,j.input);
+    if(j.assessment.authority!=='V2_DERIVED_NOT_CANONICAL'||j.assessment.canonicalHash!==j.snapshot.hash
+      ||j.assessment.sourceHash!==(j.source?.hash??null)||j.assessment.sourceScopeHash!==(j.source?.scopeHash??null))
+      throw new V2Error('STALE_DERIVED_ASSESSMENT','Derived validation must bind this exact canonical packet and server source.',409);
+    return j.assessment;
+  }
+  private sameAssessment(j:OnepageJob,fresh:{assessment?:CompileAssessment;source?:SourceState|null}){
+    this.jobAssessment(j);
+    if(!j.assessment||!fresh.assessment)return !j.assessment&&!fresh.assessment;
+    const {sourceHash:oldReceipt,...oldValue}=j.assessment;
+    const {sourceHash:newReceipt,...newValue}=fresh.assessment;
+    // Only the freshly observed source receipt identity may change. Exact pool,
+    // canonical and all derived validation values must remain identical.
+    return oldReceipt===(j.source?.hash??null)&&newReceipt===(fresh.source?.hash??null)
+      &&isDeepStrictEqual(oldValue,newValue);
+  }
+  private assignCompilation(j:OnepageJob,fresh:{assessment?:CompileAssessment;source?:SourceState|null}){
+    if(fresh.assessment){j.source=fresh.source??null;j.assessment=fresh.assessment;}
+  }
+  private contentApprovalRequired(j:OnepageJob){
+    return j.input.contentReviewRequired||j.input.executionMode==='review_first'
+      ||activeContentApprovalPolicy(j.snapshot.packet)==='REQUIRED_BY_ACTIVE_POLICY';
+  }
   private async update(owner:string,id:string,revision:number,mutate:(j:OnepageJob)=>void,operation?:OperationKey){
     return await this.options.store.update(owner,id,revision,current=>{const j=current as OnepageJob;notCancelled(j);mutate(j);return j;},operation) as OnepageJob;
   }
   private snapshot(packet:Packet){return createSnapshot(packet,{sourceUrl:this.options.sourceUrl??'https://uid-brands-gateway-preview.onrender.com/api/tools/compile_onepage_job',observedAt:new Date().toISOString(),baselineCommit:this.options.baselineCommit,visibility:'public'});}
   async start(owner:string,input:unknown){
     const parsed=StartSchema.parse(safeJson(input));
+    if(parsed.executionMode==='review_first')parsed.contentReviewRequired=true;
     if(!parsed.sourceUrl&&!parsed.productLine)throw new V2Error('SOURCE_OR_PRODUCT_LINE_REQUIRED','Provide an exact product line name or a source URL.');
     const inputHash=hash(parsed),existing=await this.options.store.findByKey(owner,parsed.idempotencyKey,inputHash);
     if(existing)return this.summary(existing as OnepageJob);
-    const packet=await this.options.compile({brand:parsed.brand,source_url:parsed.sourceUrl,source_type:parsed.sourceType,product_line:parsed.productLine});
+    const inputForCompile={brand:parsed.brand,source_url:parsed.sourceUrl,source_type:parsed.sourceType,product_line:parsed.productLine};
+    const compiled=this.options.compileJob?await this.options.compileJob(inputForCompile):{packet:await this.options.compile(inputForCompile)};
+    const packet=compiled.packet;
     const snapshot=this.snapshot(packet);
-    const j=await this.options.store.create(owner,parsed.idempotencyKey,inputHash,{schemaVersion:'uid-brands-v2.job/1',input:parsed,snapshot,contentRevision:0,stepIndex:0,completed:[],state:'READY',blockers:[],coverage:{},inspections:[],references:[],assets:{},qc:{},approvals:[],retryCount:0}) as OnepageJob;
+    const j=await this.options.store.create(owner,parsed.idempotencyKey,inputHash,{schemaVersion:'uid-brands-v2.job/1',input:parsed,snapshot,...('source' in compiled?{source:compiled.source,assessment:compiled.assessment}:{}),contentRevision:0,stepIndex:0,completed:[],state:'READY',blockers:[],coverage:{},inspections:[],references:[],assets:{},qc:{},approvals:[],retryCount:0}) as OnepageJob;
     return this.summary(j);
   }
   async state(owner:string,id:string){return this.summary(await this.read(owner,id));}
-  summary(j:OnepageJob){const named=namedProductScope(j.input,j.research,j.productTypeScope),context=this.contextMetadata(j),action=j.state==='BLOCKED'?j.blockers[0]??'Resolve blocker':`Complete ${currentStep(j)}`;return {jobId:j.jobId,storageRevision:j.storageRevision,contentRevision:j.contentRevision,state:j.state,stage:currentStep(j),context,completedSteps:j.completed,canonicalSteps:j.snapshot.packet.execution,canonicalHash:j.snapshot.hash,canonicalRevision:j.snapshot.packet.resolved,blockers:j.blockers,conflicts:j.snapshot.conflicts,mode:j.plan?.mode??null,productLine:j.input.productLine??null,sourceUrl:named.sourceUrl??null,namedScopeRequired:!j.input.sourceUrl&&!!j.input.productLine,namedScopeIssues:named.issues,planHash:j.planHash??null,expectedSlots:j.plan?requiredSlots(j).map((a:any)=>a.slot):[],assets:Object.fromEntries(Object.entries(j.assets).map(([k,a])=>[k,{sha256:a.sha256,width:a.width,height:a.height,format:a.format}])),render:j.render?{inputHash:j.render.inputHash,desktop:j.render.desktop,mobile:j.render.mobile,htmlArtifact:j.render.htmlArtifact,cssArtifact:j.render.cssArtifact,previewBundle:j.render.previewBundle,visualQcPerformed:false}:null,delivery:j.delivery??null,approvals:j.approvals,evidenceIds:(j.research?.sources??[]).map((r:any)=>r.id),referenceIds:j.references.map(r=>r.id),qcScopes:Object.keys(j.qc),expiresAt:j.expiresAt,nextAction:j.state==='CANCELLED'?'This job is cancelled; start a new job to continue.':j.state==='COMPLETE'?'Delivery is complete; retrieve the validated artifacts.':context.loaded?`${action}. Use the issued stage context; reload it if lost or starting a new session.`:j.state==='BLOCKED'?action:`Load stage context and complete ${currentStep(j)}`,testMode:true,semanticInspection:'HOST_OR_HUMAN_REPORTED_NOT_SERVER_VISION'};}
+  summary(j:OnepageJob){this.jobAssessment(j);const named=namedProductScope(j.input,j.research,j.productTypeScope,j.source),context=this.contextMetadata(j);const flow=continuation({jobId:j.jobId,revision:j.storageRevision,state:j.state,mode:j.input.executionMode,completed:j.completed,stage:currentStep(j),contextLoaded:context.loaded,blockers:j.blockers,sourceStatus:j.source?.resolution.status,sourceRetryable:j.source?.resolution.retryable,sourceRetryCount:j.sourceRetryCount,retryAfterSeconds:j.source?.resolution.retry_after_ms==null?null:Math.ceil(j.source.resolution.retry_after_ms/1000)});const {instruction,...flowState}=flow;return {continuation:flowState,executionMode:j.input.executionMode??'full_outcome',...(j.source?{sourceResolution:{status:j.source.resolution.status,sourceUrl:j.source.resolution.source_url,matchedCount:j.source.resolution.matched_count,scopeHash:j.source.scopeHash,authority:j.source.resolution.evidence.authority,visibility:j.source.resolution.visibility_scope,issues:j.source.resolution.issues,recovery:j.source.resolution.recovery,lookup:'job:source',pixelsInspected:false}}:{}),jobId:j.jobId,storageRevision:j.storageRevision,contentRevision:j.contentRevision,state:j.state,stage:currentStep(j),context,completedSteps:j.completed,canonicalSteps:j.snapshot.packet.execution,canonicalHash:j.snapshot.hash,canonicalRevision:j.snapshot.packet.resolved,blockers:j.blockers,conflicts:j.snapshot.conflicts,mode:j.plan?.mode??null,productLine:j.input.productLine??null,sourceUrl:named.sourceUrl??null,namedScopeRequired:!j.input.sourceUrl&&!!j.input.productLine,namedScopeIssues:named.issues,planHash:j.planHash??null,expectedSlots:j.plan?requiredSlots(j).map((a:any)=>a.slot):[],assets:Object.fromEntries(Object.entries(j.assets).map(([k,a])=>[k,{sha256:a.sha256,width:a.width,height:a.height,format:a.format}])),render:j.render?{inputHash:j.render.inputHash,desktop:j.render.desktop,mobile:j.render.mobile,htmlArtifact:j.render.htmlArtifact,cssArtifact:j.render.cssArtifact,previewBundle:j.render.previewBundle,visualQcPerformed:false}:null,delivery:j.delivery??null,approvals:j.approvals,evidenceIds:(j.research?.sources??[]).map((r:any)=>r.id),referenceIds:j.references.map(r=>r.id),qcScopes:Object.keys(j.qc),expiresAt:j.expiresAt,nextAction:instruction,testMode:true,semanticInspection:'HOST_OR_HUMAN_REPORTED_NOT_SERVER_VISION'};}
   async getStageContext(owner:string,id:string){
-    const j=await this.read(owner,id);notCancelled(j);
+    const j=await this.read(owner,id);notCancelled(j);const assessment=this.jobAssessment(j);
     const step=currentStep(j),bundle=this.contexts.get(owner,id,j.snapshot,step,{templateMode:j.plan?.mode});
     const candidates=[...j.snapshot.packet.execution,...EXTRAS].filter(candidate=>contextStage(candidate)===bundle.stage);
     const unchanged=candidates.every(candidate=>isDeepStrictEqual(j.coverage[candidate],bundle.receipt));
     const updated=unchanged?j:await this.update(owner,id,j.storageRevision,current=>{for(const candidate of candidates)current.coverage[candidate]=bundle.receipt;});
-    return {...bundle,jobId:id,storageRevision:updated.storageRevision,contentRevision:j.contentRevision,step,artifacts:Object.fromEntries(Object.entries(j.assets).map(([slot,a])=>[slot,a.sha256])),researchHash:j.researchHash??null,jobLookups:['job:plan','job:research','job:inspections','job:references','job:productTypeScope','qc-requirements:research','qc-requirements:content','qc-requirements:asset:<slot>','qc-requirements:overall'],approvalPolicy:{contentReviewRequired:j.input.contentReviewRequired,finalAndPackageApprovalRequired:true}};
+    return {...bundle,...(j.assessment?{derivedAssessment:{authority:assessment.authority,canonicalHash:assessment.canonicalHash,sourceScopeHash:assessment.sourceScopeHash,source_issues:assessment.source_issues,contentApprovalPolicy:assessment.contentApprovalPolicy,readiness:assessment.readiness,...(['research','content','allocation'].includes(bundle.stage)?{research_validation:assessment.research_validation,content_plan_assessment:assessment.content_plan_assessment}:{}),lookup:'job:assessment'}}:{}),jobId:id,storageRevision:updated.storageRevision,contentRevision:j.contentRevision,step,artifacts:Object.fromEntries(Object.entries(j.assets).map(([slot,a])=>[slot,a.sha256])),researchHash:j.researchHash??null,jobLookups:['job:plan','job:research','job:inspections','job:references','job:productTypeScope','job:source','job:assessment','qc-requirements:research','qc-requirements:content','qc-requirements:asset:<slot>','qc-requirements:overall'],approvalPolicy:{contentReviewRequired:this.contentApprovalRequired(j),finalAndPackageApprovalRequired:true}};
   }
   async getFullContext(owner:string,id:string){const j=await this.read(owner,id);return {jobId:id,snapshotHash:j.snapshot.hash,packet:fullContext(j.snapshot)};}
   async getRuleOrEvidence(owner:string,id:string,path:string){return this.ruleOrEvidenceFromJob(await this.read(owner,id),path);}
@@ -150,9 +189,9 @@ export class OnepageOrchestrator {
     const j=await this.read(owner,id);
     return {entries:paths.map(path=>({path,value:this.ruleOrEvidenceFromJob(j,path)}))};
   }
-  private ruleOrEvidenceFromJob(j:OnepageJob,path:string){if(path.startsWith('qc-requirements:')){const scope=path.slice('qc-requirements:'.length);return {scope,inputHashes:this.expectedQcHashes(j,scope),criteria:this.qcCriteria(j,scope),canonicalReportsRequired:scope==='overall',contentVersion:String(j.contentRevision),taskId:j.jobId};}if(['job:plan','job:research','job:inspections','job:references','job:productTypeScope'].includes(path)){const field=path.slice(4);return safeJson((j as any)[field]??null);}if(path.startsWith('evidence:')){const source=j.research?.sources?.find((s:any)=>s.id===path.slice(9));if(!source)throw new V2Error('EVIDENCE_NOT_FOUND','Evidence does not exist in this job.',404);return safeJson(source);}return readContextPath(j.snapshot,path);}
+  private ruleOrEvidenceFromJob(j:OnepageJob,path:string){if(path.startsWith('qc-requirements:')){const scope=path.slice('qc-requirements:'.length);return {scope,inputHashes:this.expectedQcHashes(j,scope),criteria:this.qcCriteria(j,scope),canonicalReportsRequired:scope==='overall',contentVersion:String(j.contentRevision),taskId:j.jobId};}if(['job:plan','job:research','job:inspections','job:references','job:productTypeScope','job:source','job:assessment'].includes(path)){const field=path.slice(4);return safeJson((j as any)[field]??null);}if(path.startsWith('evidence:')){const source=j.research?.sources?.find((s:any)=>s.id===path.slice(9));if(!source)throw new V2Error('EVIDENCE_NOT_FOUND','Evidence does not exist in this job.',404);return safeJson(source);}return readContextPath(j.snapshot,path);}
   private sourceInspectionBlockers(j:OnepageJob){
-    const result:string[]=[...namedProductScope(j.input,j.research,j.productTypeScope).issues];
+    const result:string[]=[...namedProductScope(j.input,j.research,j.productTypeScope,j.source).issues,...(this.jobAssessment(j).source_issues??[])];
     for(const source of j.research?.sources??[]){
       if(source.kind!=='target_pdp')continue;
       for(const item of source.pdp_coverage?.gallery?.items??[]){
@@ -165,9 +204,8 @@ export class OnepageOrchestrator {
     }
     return result;
   }
-  async submitResearch(owner:string,id:string,revision:number,input:unknown){
-    const j=await this.read(owner,id);assertRevision(j,revision);
-    const data=ResearchSchema.parse(safeJson(input));
+  private async validateSubmissionEvidence(j:OnepageJob,data:z.infer<typeof ResearchSchema>){
+    const owner=j.owner,id=j.jobId;
     if(data.inspections.length&&!j.input.capabilities.artifactTransfer)throw new V2Error('HOST_ARTIFACT_TRANSFER_UNAVAILABLE','Host must transfer real inspected evidence bytes.');
     // Reuse only successful technical byte checks within this submission. Every
     // inspection/reference still undergoes its own identity, scope and evidence checks.
@@ -182,18 +220,84 @@ export class OnepageOrchestrator {
     const seen=new Set<string>();
     for(const r of data.inspections){timestampNotFuture(r.inspectedAt);const key=r.sourceId+':'+r.itemId;if(seen.has(key))throw new V2Error('DUPLICATE_INSPECTION','Each media item needs one unambiguous receipt.');seen.add(key);if(r.method==='video_playback')throw new V2Error('VIDEO_BYTE_VALIDATION_UNAVAILABLE','This runtime cannot validate video artifacts; preserve unsupported playback evidence and block the affected step.');if(!j.input.capabilities.imageInspection)throw new V2Error('HOST_VISION_UNAVAILABLE','Host did not advertise actual image inspection.');await verifyArtifact(r.artifactHash);const source=(data.research.sources as any[])?.find(s=>s.id===r.sourceId);if(!source||![...(source.pdp_coverage?.gallery?.items??[]),...(source.pdp_coverage?.details?.items??[])].some((item:any)=>item.id===r.itemId))throw new V2Error('EVIDENCE_ITEM_MISMATCH','Inspection must identify an exact research media item.');}
     for(const r of data.references){timestampNotFuture(r.observedAt);if(r.status==='inspected'){if(!r.artifactHash||!r.sourceUrl)throw new V2Error('REFERENCE_BYTES_REQUIRED','Inspected visual references require source URL and actual bytes.');await verifyArtifact(r.artifactHash,true);if(r.kind==='eo'&&!this.sameBrandEo(j,r))throw new V2Error('EO_REFERENCE_SCOPE','EO visual reference must name this brand and an actual same-brand originating page.');}}
+  }
+  /** Single fresh-compile boundary for submission reuse. No timestamps or other
+   * packet fields are removed to manufacture equality with the pinned snapshot. */
+  private async freshSubmissionSnapshot(j:OnepageJob,data:z.infer<typeof ResearchSchema>){
+    if(this.options.compileJob){
+      const compiled=await this.options.compileJob({brand:j.input.brand,source_url:j.input.sourceUrl,source_type:j.input.sourceType,product_line:j.input.productLine,research:data.research},j.source);
+      const named=namedProductScope(j.input,data.research,data.productTypeScope,compiled.source);
+      named.issues=[...new Set([...named.issues,...compiled.assessment.source_issues])];
+      return {...compiled,snapshot:this.snapshot(compiled.packet),named};
+    }
     const named=namedProductScope(j.input,data.research,data.productTypeScope);
     // Preserve incomplete name-resolution evidence without compiling research against an invented URL.
     const packet=named.issues.length?j.snapshot.packet:await this.options.compile({brand:j.input.brand,source_url:named.sourceUrl,source_type:named.sourceType??j.input.sourceType,product_line:j.input.productLine,research:data.research});
     const snapshot=named.issues.length?j.snapshot:this.snapshot(packet);
-    const updated=await this.update(owner,id,revision,current=>{current.snapshot=snapshot;current.research=data.research;current.researchHash=hash(data.research);if(data.productTypeScope)current.productTypeScope=data.productTypeScope;else delete current.productTypeScope;current.inspections=data.inspections;current.references=data.references;current.contentRevision++;current.coverage={};current.stepIndex=0;current.completed=[];delete current.plan;delete current.planHash;current.assets={};current.qc={};current.approvals=[];delete current.render;delete current.delivery;current.state='READY';current.blockers=[];});
-    return {state:this.summary(updated),validation:{research:packet.research_validation,contentPlan:packet.content_plan_assessment,...(!j.input.sourceUrl&&j.input.productLine?{productTypeScope:{evaluation:named.evaluation,issues:named.issues,sourceVerifiedByServer:false}}:{})},snapshotReplacedAtomically:true};
+    return {named,packet,snapshot,source:undefined,assessment:undefined};
+  }
+  /** A no-op preserves existing review, never creates it. Re-read the actual
+   * owner-scoped bytes and reject stale bindings before the final CAS transaction. */
+  private async validateRetainedSubmission(j:OnepageJob){
+    const stale=(condition:boolean)=>{if(condition)throw new V2Error('STALE_SUBMISSION_OUTPUT','Retained output no longer matches this exact submission; revise the affected work.',409);};
+    stale(!!j.research&&j.researchHash!==hash(j.research));
+    stale(!!j.plan&&j.planHash!==hash(j.plan));
+    const bytesByHash=new Map<string,Buffer>();
+    const artifact=async(receipt:{sha256:string;byteLength?:number})=>{
+      sha.parse(receipt.sha256);
+      let bytes=bytesByHash.get(receipt.sha256);
+      if(!bytes){bytes=Buffer.from(await this.options.artifacts.get(j.owner,j.jobId,receipt.sha256));stale(!bytes.length||hash(bytes)!==receipt.sha256);bytesByHash.set(receipt.sha256,bytes);}
+      stale(receipt.byteLength!==undefined&&receipt.byteLength!==bytes.length);return bytes;
+    };
+    for(const [slot,a] of Object.entries(j.assets)){
+      const spec=requiredSlots(j).find((s:any)=>s.slot===slot);
+      stale(!j.plan||!spec||a.planHash!==j.planHash||a.contentRevision!==j.contentRevision);
+      const checked=await validateAssetBytes(await artifact(a),spec,a.sha256);
+      stale(checked.width!==a.width||checked.height!==a.height||checked.format!==a.format);
+    }
+    for(const [scope,q] of Object.entries(j.qc))stale(q.snapshotHash!==j.snapshot.hash||!this.expectedQcHashes(j,scope).length||!equal(allHashes(q.inputHashes),this.expectedQcHashes(j,scope)));
+    for(const a of j.approvals)stale(a.inputHash!==(a.kind==='content'?j.planHash:j.render?.inputHash)||!this.qcPass(j,a.kind==='content'?'content':'overall'));
+    if(j.render){
+      stale(!j.plan||j.render.contentRevision!==j.contentRevision||requiredSlots(j).some((s:any)=>!j.assets[s.slot]));
+      for(const key of ['desktop','mobile']){
+        const r=j.render[key];stale(!r);
+        const checked=await validateAssetBytes(await artifact(r),{slot:'ui_mapping_preview',size:'full_page'},r.sha256);
+        stale(checked.width!==r.width||checked.height!==r.height);
+      }
+      stale(!j.render.htmlArtifact||!j.render.cssArtifact||!j.render.previewBundle);
+      stale(hash(await artifact(j.render.htmlArtifact))!==hash(j.render.html)||hash(await artifact(j.render.cssArtifact))!==hash(j.render.css));
+      const preview=j.render.previewBundle;
+      stale(preview.inputHash!==j.render.inputHash||preview.contentRevision!==j.contentRevision||preview.boundHtmlHash!==j.render.boundHtmlHash);
+      readStoredZip(await artifact(preview));
+    }
+    if(j.delivery){
+      stale(!j.render||j.delivery.inputHash!==j.render.inputHash||j.delivery.contentRevision!==j.contentRevision||j.delivery.manifest?.archiveSha256!==j.delivery.sha256||!j.approvals.some(a=>a.kind==='package'&&a.inputHash===j.render.inputHash));
+      readStoredZip(await artifact(j.delivery));
+    }
+  }
+  async submitResearch(owner:string,id:string,revision:number,input:unknown){
+    const j=await this.read(owner,id);assertRevision(j,revision);
+    const data=ResearchSchema.parse(safeJson(input));
+    await this.validateSubmissionEvidence(j,data);
+    const fresh=await this.freshSubmissionSnapshot(j,data);
+    const {named,packet,snapshot}=fresh;
+    const assessment=fresh.assessment??packet;
+    const unchanged=!named.issues.length&&this.sameAssessment(j,fresh)&&snapshot.hash===j.snapshot.hash&&j.researchHash===hash(data.research)&&isDeepStrictEqual(j.research,data.research)&&isDeepStrictEqual(j.inspections,data.inspections)&&isDeepStrictEqual(j.references,data.references)&&isDeepStrictEqual(j.productTypeScope,data.productTypeScope);
+    if(unchanged){
+      await this.validateRetainedSubmission(j);
+      // The storage audit revision advances. Content revision, context coverage,
+      // blockers, QC and approvals stay byte-for-byte bound to their prior inputs.
+      const updated=await this.update(owner,id,revision,current=>this.assignCompilation(current,fresh));
+      return {state:this.summary(updated),validation:{research:assessment.research_validation,contentPlan:assessment.content_plan_assessment,...(!j.input.sourceUrl&&j.input.productLine?{productTypeScope:{evaluation:named.evaluation,issues:named.issues,sourceVerifiedByServer:fresh.source?.resolution.status==='RESOLVED'&&fresh.source.resolution.source_verified_by_server===true}}:{})},snapshotReplacedAtomically:false,submission:{status:'UNCHANGED' as const,freshCanonicalRead:true}};
+    }
+    const updated=await this.update(owner,id,revision,current=>{current.sourceRetryCount=fresh.source?.resolution.status==='RESOLVED'?0:(current.sourceRetryCount??0)+(j.source?.resolution.status==='BLOCKED'?1:0);current.snapshot=snapshot;this.assignCompilation(current,fresh);current.research=data.research;current.researchHash=hash(data.research);if(data.productTypeScope)current.productTypeScope=data.productTypeScope;else delete current.productTypeScope;current.inspections=data.inspections;current.references=data.references;current.contentRevision++;current.coverage={};current.stepIndex=0;current.completed=[];delete current.plan;delete current.planHash;current.assets={};current.qc={};current.approvals=[];delete current.render;delete current.delivery;current.state='READY';current.blockers=[];});
+    return {state:this.summary(updated),validation:{research:assessment.research_validation,contentPlan:assessment.content_plan_assessment,...(!j.input.sourceUrl&&j.input.productLine?{productTypeScope:{evaluation:named.evaluation,issues:named.issues,sourceVerifiedByServer:fresh.source?.resolution.status==='RESOLVED'&&fresh.source.resolution.source_verified_by_server===true}}:{})},snapshotReplacedAtomically:true,submission:{status:'REPLACED' as const,freshCanonicalRead:!named.issues.length}};
   }
   private planIssues(j:OnepageJob,plan:Plan){
     if(!j.research)return ['RESEARCH_REQUIRED'];
     const r=structuredClone(j.research);r.analysis??={};r.analysis.content_plan??={};r.analysis.content_plan.ui_copy=plan.copy;
-    const assessment=evaluateOnepageContentPlan(r,j.snapshot.packet.research_validation??{status:'AWAITING_RESEARCH',structurally_supported_claim_ids:[]},j.snapshot.packet.creative_quality_contract?.status!=='COMPILED',Number(j.snapshot.packet.acquisition_contract?.min_verified_designs));
-    const issues=[...assessment.issues,...namedProductScope(j.input,j.research,j.productTypeScope).issues];
+    const assessment=evaluateOnepageContentPlan(r,this.jobAssessment(j).research_validation??{status:'AWAITING_RESEARCH',structurally_supported_claim_ids:[]},j.snapshot.packet.creative_quality_contract?.status!=='COMPILED',Number(j.snapshot.packet.acquisition_contract?.min_verified_designs),{contentApprovalPolicy:activeContentApprovalPolicy(j.snapshot.packet),...(j.source?.resolution.status==='RESOLVED'?{namedProductScope:{catalog_product_ids:j.source.resolution.product_ids}}:{})});
+    const issues=[...assessment.issues,...namedProductScope(j.input,j.research,j.productTypeScope,j.source).issues];
     if(assessment.status!=='READY_FOR_HOST_REVIEW')issues.push(assessment.status);
     if(r.analysis.content_plan.post_story?.mode!==plan.mode)issues.push('PLAN_MODE_DOES_NOT_MATCH_RESEARCH_DECISION');
     issues.push(...validateOnepageUiCopy(plan.copy,plan.mode,r.analysis.content_plan.post_story?.insight_indexes?.length??0));
@@ -210,9 +314,18 @@ export class OnepageOrchestrator {
     return [...new Set(issues)];
   }
   async submitPlan(owner:string,id:string,revision:number,input:unknown){
-    const j=await this.read(owner,id);assertRevision(j,revision);const plan=PlanSchema.parse(safeJson(input));
+    const j=await this.read(owner,id);assertRevision(j,revision);assertExecutionScope(j.input.executionMode,'plan');const plan=PlanSchema.parse(safeJson(input));
     const issues=this.planIssues(j,plan);if(issues.length)throw new V2Error('INVALID_PLAN',issues.join('; '),422);
-    const updated=await this.update(owner,id,revision,current=>{current.plan=plan;current.planHash=hash(plan);current.contentRevision++;current.assets={};current.qc=current.qc.research?{research:current.qc.research}:{};current.approvals=[];clearDelivery(current);rewind(current,'VALIDATE_ONEPAGE_CONTENT_PLAN');});return this.summary(updated);
+    const data=ResearchSchema.parse({research:j.research,inspections:j.inspections,references:j.references,productTypeScope:j.productTypeScope});
+    await this.validateSubmissionEvidence(j,data);
+    const fresh=await this.freshSubmissionSnapshot(j,data);
+    if(fresh.named.issues.length||!this.sameAssessment(j,fresh)||fresh.snapshot.hash!==j.snapshot.hash)throw new V2Error('PLAN_CANONICAL_DRIFT','Fresh canonical context differs from the pinned research; resubmit research before planning.',409);
+    if(j.planHash===hash(plan)&&isDeepStrictEqual(j.plan,plan)){
+      await this.validateRetainedSubmission(j);
+      const updated=await this.update(owner,id,revision,current=>this.assignCompilation(current,fresh));
+      return {...this.summary(updated),submission:{status:'UNCHANGED' as const,freshCanonicalRead:true}};
+    }
+    const updated=await this.update(owner,id,revision,current=>{this.assignCompilation(current,fresh);current.plan=plan;current.planHash=hash(plan);current.contentRevision++;current.assets={};current.qc=current.qc.research?{research:current.qc.research}:{};current.approvals=[];clearDelivery(current);rewind(current,'VALIDATE_ONEPAGE_CONTENT_PLAN');});return this.summary(updated);
   }
   private assertContext(j:OnepageJob,step:string,operation?:VerifiedContextOperation){
     const receipt=j.coverage[step];if(!receipt)throw new V2Error('CONTEXT_REQUIRED',`Load the pinned context for ${step}.`,409);
@@ -223,8 +336,8 @@ export class OnepageOrchestrator {
     }catch(e){throw new V2Error('CONTEXT_BLOCKED',String((e as Error).message),409);}
   }
   async submitAsset(owner:string,id:string,revision:number,input:{slot:string;sha256:string}){
-    const j=await this.read(owner,id);assertRevision(j,revision);sha.parse(input.sha256);if(!j.plan||!j.planHash)throw new V2Error('PLAN_REQUIRED','Validated content and allocation required.',409);
-    if(j.input.contentReviewRequired&&!j.approvals.some(a=>a.kind==='content'&&a.inputHash===j.planHash))throw new V2Error('CONTENT_REVIEW_REQUIRED','User requested content approval first.',409);
+    const j=await this.read(owner,id);assertRevision(j,revision);assertExecutionScope(j.input.executionMode,'asset');sha.parse(input.sha256);if(!j.plan||!j.planHash)throw new V2Error('PLAN_REQUIRED','Validated content and allocation required.',409);
+    if(this.contentApprovalRequired(j)&&!j.approvals.some(a=>a.kind==='content'&&a.inputHash===j.planHash))throw new V2Error('CONTENT_REVIEW_REQUIRED','User requested content approval first.',409);
     this.assertContext(j,'GENERATE_SLOT_BY_SLOT');
     const unresolved=[...this.sourceInspectionBlockers(j),...this.requiredReferenceBlockers(j,input.slot)];if(unresolved.length)throw new V2Error('SOURCE_PIXELS_REQUIRED',unresolved.join('; '),409);
     if(!j.completed.includes('ALLOCATE_PRODUCTS_VARIANTS_CAST_TO_ASSETS'))throw new V2Error('ALLOCATION_NOT_ADVANCED','Finish canonical allocation prerequisites before asset submission.',409);
@@ -294,7 +407,7 @@ export class OnepageOrchestrator {
     return [...new Set(issues)];
   }
   private expectedQcHashes(j:OnepageJob,scope:string):string[]{
-    if(scope==='research')return allHashes([j.researchHash!,...j.inspections.map(r=>r.artifactHash),...(!j.input.sourceUrl&&j.productTypeScope?[hash(j.productTypeScope)]:[])].filter(Boolean));
+    if(scope==='research')return allHashes([j.researchHash!,...j.inspections.map(r=>r.artifactHash),...(j.source?[j.source.scopeHash]:!j.input.sourceUrl&&j.productTypeScope?[hash(j.productTypeScope)]:[])].filter(Boolean));
     if(scope==='content')return allHashes([j.planHash!,j.researchHash!].filter(Boolean));
     if(scope==='overall')return j.render?allHashes([j.planHash!,j.render.desktop.sha256,j.render.mobile.sha256,...Object.values(j.assets).map(a=>a.sha256),...j.inspections.map(i=>i.artifactHash),...j.references.filter(r=>r.status==='inspected'&&r.artifactHash).map(r=>r.artifactHash!)]):[];
     if(scope.startsWith('asset:')){const slot=scope.slice(6),a=j.assets[slot];return a?allHashes([a.sha256,j.planHash!,...j.inspections.filter(i=>j.plan?.allocation[slot]?.sourceIds.includes(i.sourceId)).map(i=>i.artifactHash)]):[];}
@@ -308,7 +421,7 @@ export class OnepageOrchestrator {
     return [];
   }
   async submitQc(owner:string,id:string,revision:number,input:unknown,actor=owner){
-    const j=await this.read(owner,id);assertRevision(j,revision);const receipt=QcSchema.parse(safeJson(input));timestampNotFuture(receipt.reviewedAt);
+    const j=await this.read(owner,id);assertRevision(j,revision);const receipt=QcSchema.parse(safeJson(input));assertExecutionScope(j.input.executionMode,'qc',receipt.scope);timestampNotFuture(receipt.reviewedAt);
     if(receipt.method==='host_visual'&&!j.input.capabilities.imageInspection)throw new V2Error('HOST_VISION_UNAVAILABLE','Host lacks image-inspection capability.');
     const expected=this.expectedQcHashes(j,receipt.scope),criteria=this.qcCriteria(j,receipt.scope);
     if(!expected.length||!equal(allHashes(receipt.inputHashes),expected))throw new V2Error('QC_INPUT_MISMATCH','QC must bind the exact current evidence/plan/asset/render hashes.',409);
@@ -320,21 +433,22 @@ export class OnepageOrchestrator {
   }
   private qcPass(j:OnepageJob,scope:string){const q=j.qc[scope];return !!q&&q.snapshotHash===j.snapshot.hash&&equal(allHashes(q.inputHashes),this.expectedQcHashes(j,scope))&&this.qcCriteria(j,scope).every(c=>q.findings.some(f=>f.criterion===c&&f.outcome!=='BLOCKED'))&&!q.findings.some(f=>f.outcome==='BLOCKED');}
   private stepBlockers(j:OnepageJob,step:string,contextOperation?:VerifiedContextOperation){
-    const blockers:string[]=[];try{this.assertContext(j,step,contextOperation);}catch(e){blockers.push((e as Error).message);}
-    const p=j.snapshot.packet,researchReady=['READY','READY_WITH_LIMITATIONS'].includes(p.research_validation?.status),researchQc=this.qcPass(j,'research');
+    const blockers:string[]=[...(this.jobAssessment(j).source_issues??[])];try{this.assertContext(j,step,contextOperation);}catch(e){blockers.push((e as Error).message);}
+    const p=j.snapshot.packet,a=this.jobAssessment(j),researchReady=['READY','READY_WITH_LIMITATIONS'].includes(a.research_validation?.status),researchQc=this.qcPass(j,'research');
     const researchSteps=['ACQUIRE_SOURCE','BUILD_VERIFIED_PRODUCT_POOL','CHECK_DIVERSITY_GATE','INSPECT_DESCRIPTIONS_AND_REVIEW_COVERAGE','RESEARCH_MARKETPLACE_COMPETITOR_SUPPLIER','RESEARCH_PINTEREST_PRODUCT_THEME_MARKET_REFERENCES','RESEARCH_REDDIT_CUSTOMER_CONTEXT_AND_COUNTEREVIDENCE','ANALYZE_BUYER_CONCERNS_AND_SCOPED_CLAIMS','VALIDATE_RESEARCH_BEFORE_CONTENT'];
     if(step==='VALIDATE_QUALITY_CONTRACT'&&(p.creative_quality_contract?.status!=='COMPILED'||p.quality_execution_guard?.status==='BLOCKED'))blockers.push('CANONICAL_QUALITY_CONTRACT_BLOCKED');
     if(researchSteps.includes(step)){if(!j.research||!researchReady)blockers.push('VALID_RESEARCH_REQUIRED');if(!researchQc)blockers.push('RESEARCH_SEMANTIC_REVIEW_REQUIRED');blockers.push(...this.sourceInspectionBlockers(j));}
-    if(step==='RESEARCH_PINTEREST_PRODUCT_THEME_MARKET_REFERENCES'&&!['STRUCTURALLY_COMPLETE','PARTIAL'].includes(p.pinterest_validation?.status))blockers.push('PINTEREST_RESEARCH_ATTEMPT_REQUIRED');
-    if(step==='RESEARCH_REDDIT_CUSTOMER_CONTEXT_AND_COUNTEREVIDENCE'&&!['STRUCTURALLY_COMPLETE','PARTIAL'].includes(p.reddit_validation?.status))blockers.push('REDDIT_RESEARCH_ATTEMPT_REQUIRED');
-    if(step==='SELECT_INCREMENTAL_CUSTOMER_VALUE'&&!['READY_FOR_HOST_REVIEW','NO_INCREMENTAL_VALUE'].includes(p.insight_value_assessment?.status))blockers.push('INCREMENTAL_VALUE_ASSESSMENT_REQUIRED');
+    if(step==='RESEARCH_PINTEREST_PRODUCT_THEME_MARKET_REFERENCES'&&!['STRUCTURALLY_COMPLETE','PARTIAL'].includes(a.pinterest_validation?.status))blockers.push('PINTEREST_RESEARCH_ATTEMPT_REQUIRED');
+    if(step==='RESEARCH_REDDIT_CUSTOMER_CONTEXT_AND_COUNTEREVIDENCE'&&!['STRUCTURALLY_COMPLETE','PARTIAL'].includes(a.reddit_validation?.status))blockers.push('REDDIT_RESEARCH_ATTEMPT_REQUIRED');
+    if(step==='SELECT_INCREMENTAL_CUSTOMER_VALUE'&&!['READY_FOR_HOST_REVIEW','NO_INCREMENTAL_VALUE'].includes(a.insight_value_assessment?.status))blockers.push('INCREMENTAL_VALUE_ASSESSMENT_REQUIRED');
     if(step==='CLIPO_REFERENCE_DISCOVERY'&&!j.references.some(r=>r.kind==='clipo'))blockers.push('CLIPO_DISCOVERY_ATTEMPT_REQUIRED');
     if(step==='HUMAN_REALISM_REFERENCE_DISCOVERY'&&!j.references.some(r=>r.kind==='human_realism'))blockers.push('HUMAN_REALISM_DISCOVERY_OR_JUSTIFIED_NA_REQUIRED');
     if(['CLIPO_REFERENCE_DISCOVERY','HUMAN_REALISM_REFERENCE_DISCOVERY'].includes(step)&&j.references.some(r=>r.required&&r.status!=='inspected'))blockers.push('EXPLICITLY_REQUIRED_REFERENCE_UNAVAILABLE');
     if(['SELECT_INCREMENTAL_CUSTOMER_VALUE','VALIDATE_ONEPAGE_CONTENT_PLAN','BUILD_CONTENT_MAP','BUILD_ASSET_MANIFEST','ALLOCATE_PRODUCTS_VARIANTS_CAST_TO_ASSETS','GENERATE_SLOT_BY_SLOT'].includes(step)){
+      if(j.assessment?.contentApprovalPolicy==='FOLLOW_ACTIVE_POLICY_AND_EXPLICIT_USER_SCOPE')blockers.push('ACTIVE_CONTENT_POLICY_UNRESOLVED');
       if(!j.plan)blockers.push('VALIDATED_CONTENT_PLAN_REQUIRED');else blockers.push(...this.planIssues(j,j.plan));
       if(!this.qcPass(j,'content'))blockers.push('CONTENT_SEMANTIC_REVIEW_REQUIRED');
-      if(j.input.contentReviewRequired&&!j.approvals.some(a=>a.kind==='content'&&a.inputHash===j.planHash))blockers.push('EXPLICIT_CONTENT_APPROVAL_REQUIRED');
+      if(this.contentApprovalRequired(j)&&!j.approvals.some(a=>a.kind==='content'&&a.inputHash===j.planHash))blockers.push('EXPLICIT_CONTENT_APPROVAL_REQUIRED');
     }
     if(step==='GENERATE_SLOT_BY_SLOT'){
       for(const s of requiredSlots(j))if(!j.assets[s.slot]||j.assets[s.slot].planHash!==j.planHash)blockers.push('MISSING_CURRENT_ASSET:'+s.slot);
@@ -352,7 +466,14 @@ export class OnepageOrchestrator {
     return [...new Set(blockers)];
   }
   async advance(owner:string,id:string,revision:number){
-    const j=await this.read(owner,id);assertRevision(j,revision);if(j.state==='COMPLETE')return this.summary(j);
+    const j=await this.read(owner,id);assertRevision(j,revision);if(j.state==='COMPLETE'||scopeFinished(j.input.executionMode,j.completed))return this.summary(j);
+    if(this.options.compileJob&&!j.input.sourceUrl&&j.input.productLine&&j.source?.resolution.status!=='RESOLVED'){
+      if(j.source?.resolution.status==='BLOCKED'&&(!j.source.resolution.retryable||(j.sourceRetryCount??0)>=3))throw new V2Error('SOURCE_RETRY_LIMIT','Source recovery is unavailable or three retries are exhausted; inspect the exact source issue.',409);
+      if(j.plan||Object.keys(j.assets).length)throw new V2Error('SOURCE_REFRESH_REQUIRES_RESEARCH','Refresh research before changing a source associated with creative work.',409);
+      if(j.research)return (await this.submitResearch(owner,id,revision,{research:j.research,inspections:j.inspections,references:j.references,productTypeScope:j.productTypeScope})).state;
+      const compiled=await this.options.compileJob({brand:j.input.brand,product_line:j.input.productLine,source_type:j.input.sourceType},j.source);
+      return this.summary(await this.update(owner,id,revision,current=>{current.sourceRetryCount=compiled.source?.resolution.status==='RESOLVED'?0:(current.sourceRetryCount??0)+(j.source?.resolution.status==='BLOCKED'?1:0);current.snapshot=this.snapshot(compiled.packet);this.assignCompilation(current,compiled);current.coverage={};current.completed=[];current.stepIndex=0;current.state=compiled.assessment.source_issues.length?'BLOCKED':'READY';current.blockers=compiled.assessment.source_issues;}));
+    }
     return this.summary(await this.update(owner,id,revision,current=>{
       // The snapshot is unchanged throughout this synchronous CAS mutation. Capture
       // it once; mutable stage, plan, QC and approval fields are still checked per step.
@@ -360,6 +481,7 @@ export class OnepageOrchestrator {
       // Execute the original ordered dependency chain, coalescing deterministic transitions.
       // A different context group, missing evidence or an approval remains a real boundary.
       for(let count=0;count<current.snapshot.packet.execution.length+EXTRAS.length;count++){
+        if(scopeFinished(current.input.executionMode,current.completed)){current.state='READY';current.blockers=[];return;}
         const step=currentStep(current),blockers=this.stepBlockers(current,step,contexts);current.blockers=blockers;
         if(blockers.length){current.state='BLOCKED';return;}
         if(step==='COMPLETE'){current.state='COMPLETE';return;}
@@ -378,7 +500,7 @@ export class OnepageOrchestrator {
         clearDelivery(current);rewind(current,'GENERATE_SLOT_BY_SLOT');return;
       }
       if(input.scope==='content'){if(input.unlockApprovedCopy)delete current.input.lockedCopy;delete current.plan;delete current.planHash;current.assets={};current.qc=current.qc.research?{research:current.qc.research}:{};current.approvals=[];current.contentRevision++;clearDelivery(current);rewind(current,'VALIDATE_ONEPAGE_CONTENT_PLAN');return;}
-      if(input.scope==='research'){delete current.productTypeScope;delete current.research;delete current.researchHash;delete current.plan;delete current.planHash;current.inspections=[];current.references=[];current.assets={};current.qc={};current.approvals=[];current.contentRevision++;current.coverage={};clearDelivery(current);rewind(current,'ACQUIRE_SOURCE');return;}
+      if(input.scope==='research'){if(current.assessment)current.assessment=assessForJob(current.snapshot.packet,validateCompileInput({brand:current.input.brand,source_url:current.input.sourceUrl,source_type:current.input.sourceType,product_line:current.input.productLine}),current.source??null);delete current.productTypeScope;delete current.research;delete current.researchHash;delete current.plan;delete current.planHash;current.inspections=[];current.references=[];current.assets={};current.qc={};current.approvals=[];current.contentRevision++;current.coverage={};clearDelivery(current);rewind(current,'ACQUIRE_SOURCE');return;}
       throw new V2Error('INVALID_REVISION_SCOPE','Unknown revision scope.');
     }));
   }
@@ -403,7 +525,7 @@ export class OnepageOrchestrator {
     return {packet:j.snapshot.packet,mode:j.plan.mode,text:j.plan.copy,assets,contentRevision:j.contentRevision,...(j.plan.mode==='faq'?{faqCount:j.research?.analysis?.content_plan?.post_story?.insight_indexes?.length}:{})};
   }
   async render(owner:string,id:string,revision:number){
-    const j=await this.read(owner,id);assertRevision(j,revision);if(j.state==='RETRYABLE')throw new V2Error('EXPLICIT_RETRY_REQUIRED','Resume the recorded retry before rendering again.',409);this.assertContext(j,'BUILD_UI_MAPPING_PREVIEW');
+    const j=await this.read(owner,id);assertRevision(j,revision);assertExecutionScope(j.input.executionMode,'render');if(j.state==='RETRYABLE')throw new V2Error('EXPLICIT_RETRY_REQUIRED','Resume the recorded retry before rendering again.',409);this.assertContext(j,'BUILD_UI_MAPPING_PREVIEW');
     if(!j.completed.includes('QA_EACH_SLOT')||requiredSlots(j).some((s:any)=>!this.qcPass(j,'asset:'+s.slot)))throw new V2Error('ASSET_QC_REQUIRED','Every current asset requires actual visual QC before overall rendering.',409);
     const lease=await this.options.store.acquireLease?.(owner,id,'render-'+randomUUID(),120_000);
     try{
@@ -421,7 +543,7 @@ export class OnepageOrchestrator {
     finally{if(lease)await this.options.store.releaseLease?.(owner,id,lease);}
   }
   async approve(owner:string,id:string,revision:number,input:{kind:'content'|'final'|'package';expectedHash:string},actor=owner){
-    const j=await this.read(owner,id);assertRevision(j,revision);if(!['content','final','package'].includes(input.kind))throw new V2Error('INVALID_APPROVAL','Unknown approval kind.');
+    const j=await this.read(owner,id);assertRevision(j,revision);assertExecutionScope(j.input.executionMode,'approval',input.kind);if(!['content','final','package'].includes(input.kind))throw new V2Error('INVALID_APPROVAL','Unknown approval kind.');
     const expected=input.kind==='content'?j.planHash:j.render?.inputHash;if(!expected||input.expectedHash!==expected)throw new V2Error('STALE_APPROVAL','Approval must bind the exact current content or rendered result.',409);
     if(input.kind==='content'&&!this.qcPass(j,'content'))throw new V2Error('CONTENT_QC_REQUIRED','Content review is incomplete.',409);
     if(input.kind!=='content'&&!this.qcPass(j,'overall'))throw new V2Error('OVERALL_QC_REQUIRED','Actual desktop/mobile visual review is incomplete.',409);
@@ -429,11 +551,18 @@ export class OnepageOrchestrator {
     return this.summary(await this.update(owner,id,revision,current=>{current.approvals=current.approvals.filter(a=>a.kind!==input.kind);current.approvals.push({kind:input.kind,inputHash:expected,reviewer:actor,approvedAt:new Date().toISOString()});if(input.kind==='content'||input.kind==='final')current.input.lockedCopy=structuredClone(current.plan!.copy);}));
   }
   async package(owner:string,id:string,revision:number,input:{productLineName:string;productSlug:string}){
-    const j=await this.read(owner,id);assertRevision(j,revision);this.assertContext(j,'PACKAGE');
+    const j=await this.read(owner,id);assertRevision(j,revision);assertExecutionScope(j.input.executionMode,'package');this.assertContext(j,'PACKAGE');
     const approved=j.approvals.find(a=>a.kind==='package'&&a.inputHash===j.render?.inputHash);if(!approved||!j.render||!this.qcPass(j,'overall')||!j.completed.includes('REVIEW'))throw new V2Error('PACKAGE_AUTHORIZATION_REQUIRED','Current overall review and explicit packaging authorization required.',409);
     // Canonical packaging requires a fresh read. Do not repin an already reviewed outcome.
-    const named=namedProductScope(j.input,j.research,j.productTypeScope);if(named.issues.length)throw new V2Error('PRODUCT_TYPE_SCOPE_REQUIRED',named.issues.join('; '),409);
-    const fresh=this.snapshot(await this.options.compile({brand:j.input.brand,source_url:named.sourceUrl,source_type:named.sourceType??j.input.sourceType,product_line:j.input.productLine,research:j.research}));
+    const named=namedProductScope(j.input,j.research,j.productTypeScope,j.source);if(named.issues.length)throw new V2Error('PRODUCT_TYPE_SCOPE_REQUIRED',named.issues.join('; '),409);
+    const freshResult=await this.freshSubmissionSnapshot(j,ResearchSchema.parse({research:j.research,inspections:j.inspections,references:j.references,productTypeScope:j.productTypeScope}));
+    if(freshResult.named.issues.length||(j.source?.scopeHash??null)!==(freshResult.source?.scopeHash??null))throw new V2Error('PACKAGE_SOURCE_DRIFT','Fresh source evidence differs or is incomplete; refresh research and review the affected outcome.',409);
+    const fresh=freshResult.snapshot;
+    if(freshResult.assessment){
+      if(!this.sameAssessment(j,freshResult))throw new V2Error('PACKAGE_ASSESSMENT_DRIFT','Fresh derived validation differs from the reviewed evidence; refresh and review before packaging.',409);
+      const assessment=freshResult.assessment;
+      if(!['READY','READY_WITH_LIMITATIONS'].includes(assessment.research_validation.status)||assessment.contentApprovalPolicy==='FOLLOW_ACTIVE_POLICY_AND_EXPLICIT_USER_SCOPE'||this.planIssues({...j,snapshot:fresh,source:freshResult.source,assessment},j.plan!).length)throw new V2Error('PACKAGE_RESEARCH_DRIFT','Fresh research/content validation no longer passes; revise and review before packaging.',409);
+    }
     const releasePolicy=(snapshot:CanonicalSnapshot)=>({rules:snapshot.registry.map(r=>({id:r.id,hash:r.hash,authority:r.authority,provenance:r.provenance,requires:r.requires,supersedes:r.supersedes})),quality:{status:snapshot.packet.creative_quality_contract?.status,revision:snapshot.packet.creative_quality_contract?.revision??null,hash:snapshot.packet.creative_quality_contract?.contract_hash??null},packaging:snapshot.packet.packaging_contract,template:snapshot.packet.ui_mapping_templates?.[j.plan!.mode],hardGates:snapshot.packet.hard_gates,execution:snapshot.packet.execution});
     if(fresh.packet.creative_quality_contract?.status!=='COMPILED'||fresh.packet.packaging_contract?.status!=='READY_AFTER_QA_AND_FINAL_OUTCOME_REVIEW'||fresh.conflicts.length||contentHash(releasePolicy(fresh))!==contentHash(releasePolicy(j.snapshot)))return this.summary(await this.update(owner,id,revision,current=>{current.state='BLOCKED';current.blockers=['PACKAGE_CANONICAL_DRIFT: refresh or resolve policy before a separately reviewed revision.'];}));
     assertRevision(await this.read(owner,id),revision);

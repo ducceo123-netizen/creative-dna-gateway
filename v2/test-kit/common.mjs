@@ -43,6 +43,35 @@ export function reportWriter(filename,protectedFiles=[]){
  return report=>{try{writeFileSync(fd,JSON.stringify(report,null,2)+'\n');}finally{if(!closed){closeSync(fd);closed=true;}}};
 }
 export function parsePacket(raw){const json=raw.startsWith('{')?raw:raw.split(/\r?\n/).filter(line=>line.startsWith('data:')).at(-1)?.slice(5);if(!json)throw Error('MCP_RESPONSE_INVALID');return JSON.parse(json);}
+/** Independent dependency-free decoder for old coverage-only and new same-response
+ * value references. All sources remain in this response; never fetch a pointer. */
+export function expandStageContextWire(bundle){
+ const fail=()=>{throw Error('INVALID_WIRE_CONTEXT_REFERENCE');},forbidden=new Set(['__proto__','prototype','constructor']);
+ const object=v=>v!==null&&typeof v==='object'&&!Array.isArray(v);
+ const safe=(v,depth=0)=>{if(depth>64)fail();if(v===null||['string','boolean'].includes(typeof v)||(typeof v==='number'&&Number.isFinite(v)))return;if(Array.isArray(v)){for(const item of v)safe(item,depth+1);return;}if(object(v)&&[Object.prototype,null].includes(Object.getPrototypeOf(v))){for(const [key,item]of Object.entries(v)){if(forbidden.has(key))fail();safe(item,depth+1);}return;}fail();};
+ safe(bundle);const size=v=>Buffer.byteLength(JSON.stringify(v));if(size(bundle)>8*1024*1024)fail();
+ if(!object(bundle)||bundle.schemaVersion!=='uid-brands-v2.stage-context/1'||!object(bundle.receipt)||!object(bundle.coverage)||bundle.receipt.coverageRef!=='#/coverage'||Object.hasOwn(bundle.receipt,'requiredRuleIds')||Object.hasOwn(bundle.receipt,'ruleHashes')||!Array.isArray(bundle.coverage.requiredRuleIds)||!object(bundle.coverage.ruleHashes))fail();
+ const result=structuredClone(bundle),encode=key=>key.replace(/~/g,'~0').replace(/\//g,'~1');
+ const parts=value=>{if(typeof value!=='string'||value.length>2048||!value.startsWith('#/')||/~(?![01])/u.test(value))fail();const keys=value.slice(2).split('/').map(key=>key.replace(/~1/g,'/').replace(/~0/g,'~'));if(keys.length>24||keys.some(key=>!key||forbidden.has(key))||'#/'+keys.map(encode).join('/')!==value)fail();return keys;};
+ const at=keys=>{let value=result;for(const key of keys){if(value===null||typeof value!=='object'||!Object.hasOwn(value,key)||(Array.isArray(value)&&!/^(0|[1-9]\d*)$/.test(key)))fail();value=value[key];}return value;};
+ const canonical=v=>Array.isArray(v)?'['+v.map(canonical).join(',')+']':object(v)?'{'+Object.keys(v).sort().map(key=>JSON.stringify(key)+':'+canonical(v[key])).join(',')+'}':JSON.stringify(v);
+ if(Object.hasOwn(result.receipt,'valueAliases')){
+  const aliases=result.receipt.valueAliases;
+  if(!object(aliases)||Object.keys(aliases).sort().join(',')!=='entries,schemaVersion'||aliases.schemaVersion!=='uid-brands-v2.value-aliases/1'||!Array.isArray(aliases.entries)||!aliases.entries.length||aliases.entries.length>64||!Array.isArray(result.templateContextRecords))fail();
+  let expandedBytes=size(result);const destinations=[],operations=[];
+  for(const entry of aliases.entries){
+   if(!object(entry)||Object.keys(entry).sort().join(',')!=='path,sha256,source'||typeof entry.sha256!=='string'||!/^[a-f0-9]{64}$/.test(entry.sha256))fail();
+   const target=parts(entry.path),source=parts(entry.source);
+   if(target[0]!=='templateContextRecords'||!/^(0|[1-9]\d*)$/.test(target[1]||'')||target[2]!=='value'||!['rules','execution','confirmed_references','source_rule_ids'].includes(target[3])||source[0]!=='data'||source[1]!=='portable_quality_playbook'||JSON.stringify(source.slice(2))!==JSON.stringify(target.slice(3)))fail();
+   const record=at(target.slice(0,2));if(!object(record)||!Array.isArray(record.paths)||!record.paths.length||!record.paths.every(path=>typeof path==='string'&&/^\/ui_mapping_templates\/(gtk|faq)\/portable_quality_playbook$/.test(path))||!object(record.value))fail();
+   if(destinations.some(keys=>(keys.length<=target.length&&keys.every((key,index)=>target[index]===key))||(target.length<=keys.length&&target.every((key,index)=>keys[index]===key))))fail();destinations.push(target);
+   if(at(target)!==null)fail();const value=at(source),bytes=size(value);if(bytes<256||bytes>128*1024||sha256(canonical(value))!==entry.sha256)fail();expandedBytes+=bytes-4;if(expandedBytes>8*1024*1024)fail();operations.push({target,value});
+  }
+  for(const {target,value}of operations)at(target.slice(0,-1))[target.at(-1)]=structuredClone(value);
+  delete result.receipt.valueAliases;
+ }
+ delete result.receipt.coverageRef;result.receipt.requiredRuleIds=structuredClone(result.coverage.requiredRuleIds);result.receipt.ruleHashes=structuredClone(result.coverage.ruleHashes);if(size(result)>8*1024*1024)fail();return result;
+}
 export function createClient(origin,token,operations=[]){
  let sequence=0;
  const authHeaders=authenticationHeaders(token);
