@@ -5,7 +5,7 @@ import { z } from 'zod';
 import { pathToFileURL } from 'node:url';
 import { performance } from 'node:perf_hooks';
 import { OnepageOrchestrator, StartSchema, ResearchSchema, PlanSchema, QcSchema } from './orchestrator.ts';
-import { compileCanonical, compileForJob, validateCompileInput, CANONICAL_COMPILER_URL } from './compiler.ts';
+import { compileCanonical, compileForJob, validateCompileInput, CANONICAL_COMPILER_URL, CanonicalReadError } from './compiler.ts';
 import { SqliteStore } from './store.ts';
 import { Pool } from 'pg';
 import { PgStore, readPgConnectionConfig } from './postgres-store.ts';
@@ -15,6 +15,7 @@ import { oauthRouterFromEnv } from './oauth.ts';
 import { safeJson, V2Error } from './core.ts';
 import { preflightAsset } from '../uid-asset-preflight.ts';
 import { projectToolResult } from './wire-response.ts';
+import { RequestRateLimiter, classifyPublicRequest } from './rate-limit.ts';
 
 export const BASELINE_COMMIT='87bf39d1f38eb1d0baee159b921efbd7e3aaf923';
 export type RuntimeStore={ [K in keyof SqliteStore]: SqliteStore[K] extends (...args:infer A)=>infer R ? (...args:A)=>R|Promise<R> : SqliteStore[K] };
@@ -24,6 +25,7 @@ const job={jobId:id},change={...job,revision};
 const detail=z.enum(['compact','full']).optional().describe('Default compact; full restores the original response fields.');
 const artifactExtension=(mime:string)=>({'image/png':'png','image/jpeg':'jpg','image/webp':'webp','application/zip':'zip','text/html':'html','text/css':'css','application/json':'json'}[mime]||'bin');
 function safeError(error:unknown) {
+  if(error instanceof CanonicalReadError)return {code:error.code,message:error.message,status:error.status,upstreamStatus:error.upstreamStatus,retryable:error.retryable,retryAfterMs:error.retryAfterMs,attempts:error.attempts,recovery:error.recovery};
   if(error instanceof V2Error)return {code:error.code,message:error.message,status:error.status};
   if(error instanceof z.ZodError)return {code:'INVALID_INPUT',message:'Input does not match the advertised schema.',status:400,issues:error.issues.map(x=>({path:x.path,code:x.code}))};
   // Only stable machine codes are safe to return; never raw upstream errors or input values.
@@ -33,7 +35,7 @@ function safeError(error:unknown) {
 export function createV2Server(principal:Principal,deps:AppDependencies) {
   const o=deps.orchestrator;
   const publicSandbox=principal.auth==='public-test';
-  const server=new McpServer({name:'uid-brands-architecture-v2-test',version:'0.4.0'},{instructions:'Isolated experimental Onepage backend. Load full pinned stage rules before creative work. Reuse them only while still available in your context and state.context identity is unchanged; reload after context loss, reconnect or identity change. Batch independent exact lookups with onepage_get_rule_or_evidence paths. State responses are compact; onepage_get_state detail=full restores audit fields. Context receipt.coverageRef points to complete coverage in the same response. Follow state.continuation in the same authorized task. Full-outcome research/content are intermediate; do not ask for a continue message. Honor explicit executionMode partial scope and real capability blockers. Named sources are resolved by the backend; onepage_advance continues a pending bounded read. Derived assessment is explicitly separate from the raw canonical packet. Resolve receipt.valueAliases only from exact values in the same response; detail=full restores them. Preserve research and actual visual inspection. Status never proves pixels inspected. Only explicit user review or package authorization permits approvals. No production writes, publishing or training tools exist.'+(publicSandbox?' Public test sandbox: no authentication. Jobs and artifacts in this namespace are shared test data, not private user data. Use a fresh unique idempotency key per task. Review records identify an anonymous test actor, not a verified person.':'')});
+  const server=new McpServer({name:'uid-brands-architecture-v2-test',version:'0.5.0'},{instructions:'Isolated experimental Onepage backend. Load full pinned stage rules before creative work. Reuse them only while still available in your context and state.context identity is unchanged; reload after context loss, reconnect or identity change. Batch independent exact lookups with onepage_get_rule_or_evidence paths. State responses are compact; onepage_get_state detail=full restores audit fields. Context receipt.coverageRef points to complete coverage in the same response. Follow state.continuation in the same authorized task. Full-outcome research/content are intermediate; do not ask for a continue message. Honor explicit executionMode partial scope and real capability blockers. Named sources are resolved by the backend; onepage_advance continues a pending bounded read. Derived assessment is explicitly separate from the raw canonical packet. Resolve receipt.valueAliases only from exact values in the same response; detail=full restores them. A 429 or unavailable canonical dependency never permits independent HTML, guessed rules, bypassed gates or a completion claim. For a confirmed admission rejection with requestAccepted=false, wait Retry-After and retry the identical request at most three times, preserving jobId, revision and idempotency key. After an ambiguous mutation failure reload existing job state before deciding; do not replay blindly or create a replacement job. Respect longer retry delays and report the exact blocker if bounded recovery is exhausted. Resume creative work only with complete pinned rules. Preserve research and actual visual inspection. Use onepage_render and inspect the complete desktop and mobile pages before overall QC; embedded images or valid links alone are insufficient. Status never proves pixels inspected. Only explicit user review or package authorization permits approvals. No production writes, publishing or training tools exist.'+(publicSandbox?' Public test sandbox: no authentication. Jobs and artifacts in this namespace are shared test data, not private user data. Use a fresh unique idempotency key per task. Review records identify an anonymous test actor, not a verified person.':'')});
   function register(name:string,description:string,schema:Record<string,z.ZodType<any,any>>,readOnly:boolean,run:(args:any)=>unknown|Promise<unknown>,reviewer=false) {
     server.registerTool(name,{description,inputSchema:schema,annotations:{readOnlyHint:readOnly,destructiveHint:false,openWorldHint:name==='onepage_start'||name==='onepage_submit_research'||name==='onepage_submit_plan'||name==='onepage_advance'}},async (args:any)=>{
       const started=performance.now();
@@ -85,7 +87,20 @@ export function createV2Server(principal:Principal,deps:AppDependencies) {
 }
 export function createV2App(deps:AppDependencies) {
   const app=express();app.disable('x-powered-by');
-  const limits=new Map<string,{count:number;reset:number}>();
+  const limiter=new RequestRateLimiter();
+  const loggedRateScopes=new Map<string,number>();
+  function admit(req:Request,res:Response):boolean {
+    const denied=limiter.consume(res.locals.principal,classifyPublicRequest({method:req.method,path:req.path,body:req.body}));
+    if(!denied)return true;
+    // No handler or mutation has run. This marker permits an exact bounded replay after Retry-After.
+    res.set({'Retry-After':String(denied.retryAfterSeconds),'X-UID-Request-Accepted':'false'});
+    res.status(429).json({error:{code:'RATE_LIMIT',message:'Request was not accepted. Preserve the same job and wait for Retry-After before retrying the same request. Missing rules never permit a standalone HTML fallback.',status:429,requestAccepted:false,retryable:true,retryAfterMs:denied.retryAfterMs,scope:denied.scope,recovery:{action:'RETRY_SAME_REQUEST',canonicalRulesRequired:true,mayBypassCanonical:false}}});
+    if((loggedRateScopes.get(denied.scope)??0)<=Date.now()){
+      loggedRateScopes.set(denied.scope,Date.now()+60_000);
+      process.stderr.write(JSON.stringify({event:'v2_admission_rate_limit',scope:denied.scope,retryAfterSeconds:denied.retryAfterSeconds,requestAccepted:false})+'\n');
+    }
+    return false;
+  }
   app.use((req,res,next)=>{res.set({'Cache-Control':'private, no-store','X-Content-Type-Options':'nosniff','Referrer-Policy':'no-referrer'});if(req.get('host')?.toLowerCase()!==new URL(deps.origin).host.toLowerCase())return res.status(403).json({error:'HOST_NOT_ALLOWED'});const origin=req.get('origin');if(origin&&origin!==deps.origin)return res.status(403).json({error:'ORIGIN_NOT_ALLOWED'});next();});
   app.get('/healthz',(_req,res)=>res.json({status:'ok',server:'uid-brands-architecture-v2-test',testMode:true,baseline:BASELINE_COMMIT,authRequired:!deps.publicTest,publicSandbox:!!deps.publicTest,...(deps.publicTest?{publicReviewIdentityVerified:false}:{}),authMode:deps.publicTest?'public-test':deps.issuer?'jwt':'test-token',creativeParity:'NOT_VERIFIED'}));
   if(deps.issuer){const metadata={resource:deps.origin+'/api/mcp',authorization_servers:[deps.issuer],bearer_methods_supported:['header'],...(deps.resourceScopes?.length?{scopes_supported:deps.resourceScopes}:{})};app.get(['/.well-known/oauth-protected-resource','/.well-known/oauth-protected-resource/api/mcp'],(_req,res)=>res.json(metadata));}
@@ -93,11 +108,13 @@ export function createV2App(deps:AppDependencies) {
   app.use(async(req,res,next)=>{
     try{
       const principal=await deps.verify(req.get('authorization'));
-      const now=Date.now();for(const [key,v] of limits)if(v.reset<now)limits.delete(key);
-      if(limits.size>1000)throw new V2Error('RATE_LIMIT','Too many active clients.',429);
-      const entry=limits.get(principal.subject)??{count:0,reset:now+60_000};entry.count++;limits.set(principal.subject,entry);
-      if(entry.count>120)throw new V2Error('RATE_LIMIT','Request limit reached. Retry after the current minute.',429);
-      res.locals.principal=principal;next();
+      res.locals.principal=principal;
+      // Private requests retain their authenticated budget before any body parsing.
+      // Public MCP classification follows bounded JSON parsing; raw artifact admission stays before upload parsing.
+      if(principal.auth!=='public-test'||req.method!=='POST'||req.path.replace(/\/$/,'')!=='/api/mcp'){
+        if(!admit(req,res))return;
+      }
+      next();
     }catch(error){const e=safeError(error);if(e.status===401)res.set('WWW-Authenticate',deps.issuer?`Bearer resource_metadata="${deps.origin}/.well-known/oauth-protected-resource/api/mcp"`:'Bearer realm="uid-brands-v2-test"');res.status(e.status).json({error:e.code});}
   });
   app.post('/v2/jobs/:jobId/artifacts',express.raw({type:['image/png','image/webp','image/jpeg'],limit:'32mb'}),async(req,res)=>{
@@ -109,11 +126,23 @@ export function createV2App(deps:AppDependencies) {
   app.use(express.json({limit:'2mb',strict:true}));
   app.all('/api/mcp',async(req:Request,res:Response)=>{
     const principal=res.locals.principal as Principal;
+    if(principal.auth==='public-test'&&req.method==='POST'&&!admit(req,res))return;
+    // The SDK's legacy batch transport can execute many operations for one
+    // admitted request. Keep exact evidence-path batching inside its bounded tool.
+    if(Array.isArray(req.body)){res.status(400).json({error:'MCP_BATCH_NOT_SUPPORTED'});return;}
     const handler=createMcpHandler(()=>createV2Server(principal,deps),{legacy:'stateless'});
     try{await toNodeHandler(handler)(req,res,req.body);}catch{if(!res.headersSent)res.status(500).json({error:'MCP_TRANSPORT_FAILED'});}
   });
   app.use((_req,res)=>res.status(404).json({error:'NOT_FOUND'}));
-  app.use((error:any,_req:Request,res:Response,_next:express.NextFunction)=>res.status(error?.type==='entity.too.large'?413:400).json({error:'INVALID_OR_OVERSIZED_REQUEST'}));
+  app.use((error:any,req:Request,res:Response,_next:express.NextFunction)=>{
+    // Failed public MCP parsing never reaches normal admission. Account it in the
+    // invalid-traffic lane; malformed input cannot consume reserved rules capacity.
+    if(res.locals.principal?.auth==='public-test'&&req.method==='POST'&&req.path.replace(/\/$/,'')==='/api/mcp'){
+      req.body=undefined;
+      if(!admit(req,res))return;
+    }
+    res.status(error?.type==='entity.too.large'?413:400).json({error:'INVALID_OR_OVERSIZED_REQUEST'});
+  });
   return app;
 }
 export async function main(){

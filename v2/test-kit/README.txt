@@ -71,8 +71,30 @@ Only the isolated endpoint is contacted; production endpoints are never called.
 This kit does not establish a real GPT connection, visual inspection, complete
 creative workflow, EO parity, billed token savings or all cross-owner boundaries.
 
-Offline argument/header/health/scope tests:
-node --test /path/test-kit/public-mode.test.mjs
+RATE-LIMIT RECOVERY AND CANONICAL RULES
+
+The client retries a JSON-RPC request only when HTTP 429 proves it was rejected
+before admission: X-UID-Request-Accepted:false plus the matching structured
+RATE_LIMIT receipt, requestAccepted:false and retryable:true. It keeps the exact
+serialized request, ID, job, revision, idempotency key and credential headers.
+There are at most three retries, respecting Retry-After and the receipt delay,
+with each wait bounded to 60 seconds. Longer or malformed delays stop recovery;
+they are never shortened. allowError calls return the first response unchanged.
+
+Network failures, timeouts, 5xx and MCP tool errors do not prove a mutation was
+unexecuted and never trigger automatic mutation replay. Reload and reconcile
+the existing job/state before deciding the next operation. Artifact GETs may
+retry a bounded 429 as read-only requests; uploads are never auto-replayed.
+
+Missing standards or failed context loading is a real blocker. Preserve the
+existing job and retry only within these bounds; never guess missing rules,
+handcraft independent HTML, replace the pinned template, or bypass QC. A final
+Onepage still needs canonical rendering and actual full-page desktop/mobile
+inspection, including lower sections. DOM/link/image checks alone do not prove
+that inspection. This kit cannot establish a GPT host's compliance with it.
+
+Offline argument/header/health/scope, context and bounded-recovery tests:
+node --test /path/test-kit/*.test.mjs
 
 fixtures/synthetic-transport.png is a synthetic mechanical-render QA image,
 not product research, a real product photograph, or an accepted creative asset.

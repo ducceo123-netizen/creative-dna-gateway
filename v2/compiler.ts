@@ -8,6 +8,38 @@ import { activeContentApprovalPolicy, attachResearch } from './source-research.t
 export const CANONICAL_COMPILER_URL='https://uid-brands-gateway-preview.onrender.com/api/tools/compile_onepage_job';
 export const CANONICAL_COMPILE_TIMEOUT_MS=90_000;
 export const MAX_CANONICAL_RESPONSE_BYTES=4_000_000;
+const MAX_CANONICAL_READ_ATTEMPTS=2,MAX_AUTOMATIC_RETRY_DELAY_MS=60_000,DEFAULT_RETRY_DELAY_MS=250;
+const TRANSIENT_HTTP_STATUSES=new Set([429,502,503,504]);
+/** Safe dependency failure metadata only: upstream bodies, URLs and credentials are never exposed. */
+export class CanonicalReadError extends Error {
+  readonly recovery:{action:'RETRY_CANONICAL_READ'|'RESOLVE_CANONICAL_READ_BLOCKER';canonicalRulesRequired:true;mayBypassCanonical:false;instruction:string};
+  constructor(readonly code:string,readonly status:number,readonly upstreamStatus:number|null,readonly retryable:boolean,readonly retryAfterMs:number|null,readonly attempts:number){
+    super(code);
+    this.recovery={action:retryable?'RETRY_CANONICAL_READ':'RESOLVE_CANONICAL_READ_BLOCKER',canonicalRulesRequired:true,mayBypassCanonical:false,
+      instruction:(retryable?'Respect retryAfterMs when provided.':'Resolve the canonical read blocker first.')+' Preserve the original job, inputs, expected revision and idempotency key. Reload any existing job state and reconcile its revision before deciding whether a mutation retry is still needed. Do not automatically replay the enclosing V2 operation: canonical read failure does not prove that operation was unexecuted. Canonical standards remain required; do not infer missing rules, skip gates, claim completion, or create an independent HTML fallback.'};
+  }
+}
+/** Unknown or excessive Retry-After values suppress automatic retry rather than shortening the server delay. */
+function retryAfter(header:string|null,now:number):{present:boolean;delay:number|null}{
+  if(header===null)return {present:false,delay:null};
+  const value=header.trim();let delay:number=NaN;
+  if(value.length<=128){
+    if(/^\d+$/.test(value))delay=Number(value)*1000;
+    else if(/^(Mon|Tue|Wed|Thu|Fri|Sat|Sun), \d{2} (Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) \d{4} \d{2}:\d{2}:\d{2} GMT$/.test(value)){
+      const date=Date.parse(value);if(Number.isFinite(date)&&new Date(date).toUTCString()===value)delay=Math.max(0,date-now);
+    }
+  }
+  return {present:true,delay:Number.isSafeInteger(delay)&&delay>=0?delay:null};
+}
+function cancelBody(response:Response):void{void response.body?.cancel().catch(()=>{});}
+function retryDelay(ms:number,signal:AbortSignal):Promise<void>{
+  return new Promise((resolve,reject)=>{
+    if(signal.aborted){reject(signal.reason);return;}
+    const done=()=>{signal.removeEventListener('abort',abort);resolve();};
+    const timer=setTimeout(done,ms),abort=()=>{clearTimeout(timer);signal.removeEventListener('abort',abort);reject(signal.reason);};
+    signal.addEventListener('abort',abort,{once:true});
+  });
+}
 export const compileInputSchema=z.object({
   brand:z.enum(['pawfecthouse','giftsoul','soulprise']),
   source_url:z.string().max(2000).optional(),
@@ -52,38 +84,73 @@ export function validateCompileInput(value: unknown): CompileInput {
   if(input.research!==undefined){assertSafeJson(input.research);if(Buffer.byteLength(JSON.stringify(input.research))>180_000)throw new Error('RESEARCH_INPUT_TOO_LARGE');rejectPrivatePayload(input.research);}
   return input;
 }
-async function boundedJson(response:Response) {
+async function boundedJson(response:Response,signal:AbortSignal) {
   const declared=Number(response.headers.get('content-length')||0);
-  if(declared>MAX_CANONICAL_RESPONSE_BYTES)throw new Error('CANONICAL_RESPONSE_TOO_LARGE');
+  if(declared>MAX_CANONICAL_RESPONSE_BYTES){cancelBody(response);throw new Error('CANONICAL_RESPONSE_TOO_LARGE');}
   if(!response.body)throw new Error('CANONICAL_RESPONSE_EMPTY');
   const reader=response.body.getReader(),parts:Uint8Array[]=[];
+  const abort=()=>{void reader.cancel().catch(()=>{});};
+  signal.addEventListener('abort',abort,{once:true});
   let size=0;
   try {
     for(;;){const {value,done}=await reader.read();if(done)break;size+=value.length;if(size>MAX_CANONICAL_RESPONSE_BYTES)throw new Error('CANONICAL_RESPONSE_TOO_LARGE');parts.push(value);}
-  } catch(error){await reader.cancel().catch(()=>{});throw error;}
-  finally{reader.releaseLock();}
+  } catch(error){void reader.cancel().catch(()=>{});throw error;}
+  finally{signal.removeEventListener('abort',abort);reader.releaseLock();}
   let packet:unknown;
   try{packet=JSON.parse(Buffer.concat(parts).toString('utf8'));}catch{throw new Error('CANONICAL_RESPONSE_INVALID_JSON');}
-  assertSafeJson(packet);
+  try{assertSafeJson(packet);}catch{throw new Error('CANONICAL_RESPONSE_INVALID');}
   if(!packet||typeof packet!=='object'||Array.isArray(packet))throw new Error('CANONICAL_RESPONSE_INVALID');
   return packet as Packet;
 }
 /** Private transport: callers must validate ordinary inputs, and verify any inventory override separately. */
 async function readCanonical(input:CompileInput, fetcher:typeof fetch):Promise<Packet> {
-  let response:Response;
-  try {
-    response=await fetcher(CANONICAL_COMPILER_URL,{
-      method:'POST',redirect:'error',cache:'no-store',
-      headers:{'Content-Type':'application/json','Accept':'application/json','User-Agent':'UID-Brands-Architecture-V2/0.1 read-only-compiler'},
-      body:JSON.stringify(input),signal:AbortSignal.timeout(CANONICAL_COMPILE_TIMEOUT_MS),
-    });
-  } catch {throw new Error('CANONICAL_READ_UNAVAILABLE');}
-  if(!response.ok) {await response.body?.cancel().catch(()=>{});throw new Error('CANONICAL_READ_HTTP_'+response.status);}
-  const packet=await boundedJson(response);
-  if(packet.resolved?.brand!==input.brand||packet.resolved?.branch!=='onepage-system')throw new Error('CANONICAL_ROUTE_MISMATCH');
-  if(packet.dynamic_job?.source_url!==(input.source_url||null))throw new Error('CANONICAL_SOURCE_MISMATCH');
-  if(!Array.isArray(packet.execution)||!Array.isArray(packet.assets)||!packet.hard_gates)throw new Error('CANONICAL_RESPONSE_INVALID');
-  return packet;
+  // Serialize once: retries cannot observe caller mutation, and only this fixed read-only operation repeats.
+  const body=JSON.stringify(input),brand=input.brand,sourceUrl=input.source_url||null;
+  const controller=new AbortController(),deadline=Date.now()+CANONICAL_COMPILE_TIMEOUT_MS;
+  let attempts=0;
+  const timeoutError=()=>new CanonicalReadError('CANONICAL_READ_TIMEOUT',504,null,true,null,attempts);
+  let timer:ReturnType<typeof setTimeout>;
+  const expired=new Promise<never>((_resolve,reject)=>{timer=setTimeout(()=>{const error=timeoutError();controller.abort(error);reject(error);},CANONICAL_COMPILE_TIMEOUT_MS);});
+  const read=async():Promise<Packet>=>{
+    for(;;){
+      if(controller.signal.aborted||Date.now()>=deadline)throw timeoutError();
+      attempts++;
+      let failure:CanonicalReadError,headerPresent=false;
+      try{
+        const response=await fetcher(CANONICAL_COMPILER_URL,{
+          method:'POST',redirect:'error',cache:'no-store',
+          headers:{'Content-Type':'application/json','Accept':'application/json','User-Agent':'UID-Brands-Architecture-V2/0.1 read-only-compiler'},
+          body,signal:controller.signal,
+        });
+        if(controller.signal.aborted){cancelBody(response);throw timeoutError();}
+        if(!response.ok){
+          const after=retryAfter(response.headers.get('retry-after'),Date.now());headerPresent=after.present;cancelBody(response);
+          throw new CanonicalReadError('CANONICAL_READ_HTTP_'+response.status,response.status===429?429:response.status===504?504:TRANSIENT_HTTP_STATUSES.has(response.status)?503:502,response.status,TRANSIENT_HTTP_STATUSES.has(response.status),after.delay,attempts);
+        }
+        let packet:Packet;
+        try{packet=await boundedJson(response,controller.signal);}
+        catch(error){
+          if(controller.signal.aborted)throw timeoutError();
+          const code=error instanceof Error&&/^CANONICAL_RESPONSE_(?:TOO_LARGE|EMPTY|INVALID_JSON|INVALID)$/.test(error.message)?error.message:null;
+          if(code)throw new CanonicalReadError(code,502,response.status,false,null,attempts);
+          throw error;
+        }
+        if(controller.signal.aborted||Date.now()>=deadline)throw timeoutError();
+        if(packet.resolved?.brand!==brand||packet.resolved?.branch!=='onepage-system')throw new CanonicalReadError('CANONICAL_ROUTE_MISMATCH',502,response.status,false,null,attempts);
+        if(packet.dynamic_job?.source_url!==sourceUrl)throw new CanonicalReadError('CANONICAL_SOURCE_MISMATCH',502,response.status,false,null,attempts);
+        if(!Array.isArray(packet.execution)||!Array.isArray(packet.assets)||!packet.hard_gates)throw new CanonicalReadError('CANONICAL_RESPONSE_INVALID',502,response.status,false,null,attempts);
+        return packet;
+      }catch(error){
+        if(controller.signal.aborted)throw timeoutError();
+        failure=error instanceof CanonicalReadError?error:new CanonicalReadError('CANONICAL_READ_UNAVAILABLE',503,null,true,null,attempts);
+      }
+      const delay=failure.retryAfterMs??DEFAULT_RETRY_DELAY_MS;
+      if(!failure.retryable||attempts>=MAX_CANONICAL_READ_ATTEMPTS||(headerPresent&&failure.retryAfterMs===null)||delay>MAX_AUTOMATIC_RETRY_DELAY_MS||Date.now()+delay>=deadline)throw failure;
+      await retryDelay(delay,controller.signal);
+    }
+  };
+  // The race includes streamed bodies and fetch implementations that ignore AbortSignal.
+  try{return await Promise.race([read(),expired]);}finally{clearTimeout(timer!);}
 }
 export async function compileCanonical(rawInput:CompileInput, fetcher:typeof fetch=fetch):Promise<Packet> {
   const input=validateCompileInput(rawInput),packet=await readCanonical(input,fetcher);

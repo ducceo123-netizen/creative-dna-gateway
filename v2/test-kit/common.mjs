@@ -1,6 +1,7 @@
 import {readFileSync,statSync,openSync,writeFileSync,closeSync} from 'node:fs';
 import {resolve} from 'node:path';
 import {createHash,randomUUID} from 'node:crypto';
+import {setTimeout as sleep} from 'node:timers/promises';
 export const ALLOWED_ORIGIN='https://uid-brands-architecture-v2-test.onrender.com';
 export const BASELINE_COMMIT='87bf39d1f38eb1d0baee159b921efbd7e3aaf923';
 export const sha256=bytes=>createHash('sha256').update(bytes).digest('hex');
@@ -42,7 +43,7 @@ export function reportWriter(filename,protectedFiles=[]){
  const fd=openSync(filename,'wx',0o600);let closed=false;
  return report=>{try{writeFileSync(fd,JSON.stringify(report,null,2)+'\n');}finally{if(!closed){closeSync(fd);closed=true;}}};
 }
-export function parsePacket(raw){const json=raw.startsWith('{')?raw:raw.split(/\r?\n/).filter(line=>line.startsWith('data:')).at(-1)?.slice(5);if(!json)throw Error('MCP_RESPONSE_INVALID');return JSON.parse(json);}
+export function parsePacket(raw){raw=raw.trimStart();const json=raw.startsWith('{')?raw:raw.split(/\r?\n/).filter(line=>line.startsWith('data:')).at(-1)?.slice(5);if(!json)throw Error('MCP_RESPONSE_INVALID');return JSON.parse(json);}
 /** Independent dependency-free decoder for old coverage-only and new same-response
  * value references. All sources remain in this response; never fetch a pointer. */
 export function expandStageContextWire(bundle){
@@ -72,19 +73,65 @@ export function expandStageContextWire(bundle){
  }
  delete result.receipt.coverageRef;result.receipt.requiredRuleIds=structuredClone(result.coverage.requiredRuleIds);result.receipt.ruleHashes=structuredClone(result.coverage.ruleHashes);if(size(result)>8*1024*1024)fail();return result;
 }
-export function createClient(origin,token,operations=[]){
- let sequence=0;
- const authHeaders=authenticationHeaders(token);
- const request=(path,options={})=>fetch(origin+path,{...options,redirect:'error',signal:AbortSignal.timeout(110000)});
- const rpc=async(method,params={},options={})=>{
-  const version=options.version||'2025-06-18',started=performance.now();
-  const response=await request('/api/mcp',{method:'POST',headers:{...authHeaders,'Content-Type':'application/json',Accept:'application/json, text/event-stream','MCP-Protocol-Version':version,...(version==='2026-07-28'?{'Mcp-Method':method,...(params.name?{'Mcp-Name':params.name}:{})}:{})},body:JSON.stringify({jsonrpc:'2.0',...(options.notification?{}:{id:++sequence}),method,params})});
-  const raw=await response.text(),packet=raw?parsePacket(raw):null;operations.push({method,...(params.name?{name:params.name}:{}),protocol:version,status:response.status,responseBytes:Buffer.byteLength(raw),durationMs:Math.round(performance.now()-started)});
-  if(options.allowError)return {response,packet};
-  if(!response.ok||packet?.error||packet?.result?.isError){let code='REQUEST_REJECTED';try{const candidate=JSON.parse(packet.result.content[0].text).error.code;if(/^[A-Z_]{1,80}$/.test(candidate))code=candidate;}catch{}operations.at(-1).errorCode=code;throw Error('MCP_OPERATION_FAILED_'+code);}
-  return packet?.result;
- };
- return {request,rpc,authHeaders,tool:async(name,input)=>JSON.parse((await rpc('tools/call',{name,arguments:input})).content[0].text)};
+export const RATE_LIMIT_RETRIES=3;
+export const MAX_RETRY_DELAY_MS=60_000;
+/** RFC 9110 Retry-After, bounded without shortening a server's requested wait. */
+export function retryAfterDelay(value,now=Date.now()){
+ if(typeof value!=='string'||value.length>128)return null;
+ value=value.trim();let milliseconds;
+ if(/^\d+$/.test(value))milliseconds=Number(value)*1000;
+ else if(/^(Mon|Tue|Wed|Thu|Fri|Sat|Sun), \d{2} [A-Z][a-z]{2} \d{4} \d{2}:\d{2}:\d{2} GMT$/.test(value))milliseconds=Date.parse(value)-now;
+ else return null;
+ if(!Number.isFinite(milliseconds)||milliseconds>MAX_RETRY_DELAY_MS)return null;
+ return Math.max(1000,milliseconds);
 }
-export function safeFailure(error){return {code:typeof error.code==='string'&&/^[A-Z_0-9]+$/.test(error.code)?error.code:error.name||'CHECK_FAILED',message:/^(?:MCP_|ISOLATED_|PRIVATE_|INVALID_|REQUIRED_|OUTPUT_)/.test(error.message)?error.message:'A request or assertion failed. Review the last recorded operation; no credentials are included.'};}
+function preAdmissionRateLimit(response,packet){
+ const e=packet?.error;
+ return response.status===429&&response.headers.get('x-uid-request-accepted')==='false'
+  &&e?.code==='RATE_LIMIT'&&e.status===429&&e.requestAccepted===false&&e.retryable===true
+  &&Number.isFinite(e.retryAfterMs)&&e.retryAfterMs>=0
+  &&e.recovery?.action==='RETRY_SAME_REQUEST'&&e.recovery.canonicalRulesRequired===true&&e.recovery.mayBypassCanonical===false;
+}
+function operationErrorCode(response,packet){
+ let code=typeof packet?.error==='string'?packet.error:packet?.error?.code;
+ try{if(packet?.result?.isError)code=JSON.parse(packet.result.content[0].text).error.code;}catch{}
+ return typeof code==='string'&&/^[A-Z_0-9]{1,80}$/.test(code)?code:response.status===429?'RATE_LIMIT':'REQUEST_REJECTED';
+}
+/** The optional runtime is only a deterministic test seam; retry bounds are fixed. */
+export function createClient(origin,token,operations=[],runtime={}){
+ let sequence=0;
+ const authHeaders=authenticationHeaders(token),fetcher=runtime.fetch??globalThis.fetch,wait=runtime.wait??((ms,signal)=>sleep(ms,undefined,{signal})),now=runtime.now??Date.now,recoveryEvents=[];
+ const send=(path,options={})=>fetcher(origin+path,{...options,redirect:'error',signal:options.signal?AbortSignal.any([options.signal,AbortSignal.timeout(110000)]):AbortSignal.timeout(110000)});
+ const waitForRetry=async(ms,signal)=>{signal?.throwIfAborted();await wait(ms,signal);signal?.throwIfAborted();};
+ const request=async(path,options={})=>{
+  options={...options,...(options.headers?{headers:new Headers(options.headers)}:{})};
+  // Safe byte downloads only. REST uploads and all other POSTs are never replayed.
+  const safeDownload=(options.method??'GET').toUpperCase()==='GET'&&options.body===undefined&&/^\/v2\/jobs\/[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}\/artifacts\/[a-f0-9]{64}$/.test(path);
+  for(let attempt=0;;attempt++){
+   const response=await send(path,options),delay=response.status===429?retryAfterDelay(response.headers.get('retry-after'),now()):null;
+   if(!safeDownload||response.status!==429||delay===null||attempt>=RATE_LIMIT_RETRIES)return response;
+   await response.body?.cancel();recoveryEvents.push({transport:'artifact-get',status:429,retryAttempt:attempt+1,delayMs:delay});await waitForRetry(delay,options.signal);
+  }
+ };
+ const rpc=async(method,params={},options={})=>{
+  const version=options.version||'2025-06-18';
+  // Capture once, before any asynchronous work. Replays keep the exact ID, job,
+  // revision, idempotency key and args even if the caller mutates its objects.
+  const body=JSON.stringify({jsonrpc:'2.0',...(options.notification?{}:{id:++sequence}),method,params}),name=typeof params.name==='string'?params.name:undefined;
+  const headers={...authHeaders,'Content-Type':'application/json',Accept:'application/json, text/event-stream','MCP-Protocol-Version':version,...(version==='2026-07-28'?{'Mcp-Method':method,...(name?{'Mcp-Name':name}:{})}:{})};
+  for(let attempt=0;;attempt++){
+   const started=performance.now(),response=await send('/api/mcp',{method:'POST',headers,body,signal:options.signal}),raw=await response.text();let packet=null;
+   try{packet=raw?parsePacket(raw):null;}catch(error){if(response.ok)throw error;}
+   const record={method,...(name?{name}:{}),protocol:version,status:response.status,responseBytes:Buffer.byteLength(raw),durationMs:Math.round(performance.now()-started),attempt:attempt+1};operations.push(record);
+   if(options.allowError)return {response,packet};
+   const rejected=preAdmissionRateLimit(response,packet),headerDelay=retryAfterDelay(response.headers.get('retry-after'),now()),bodyDelay=rejected?packet.error.retryAfterMs:null;
+   const retryDelay=rejected&&headerDelay!==null&&bodyDelay<=MAX_RETRY_DELAY_MS?Math.max(headerDelay,bodyDelay):null;
+   if(rejected&&retryDelay!==null&&attempt<RATE_LIMIT_RETRIES){record.errorCode='RATE_LIMIT';record.requestAccepted=false;record.retryDelayMs=retryDelay;recoveryEvents.push({transport:'mcp',status:429,retryAttempt:attempt+1,delayMs:retryDelay,requestAccepted:false});await waitForRetry(retryDelay,options.signal);continue;}
+   if(!response.ok||packet?.error||packet?.result?.isError){const code=operationErrorCode(response,packet);record.errorCode=code;const error=Object.assign(Error('MCP_OPERATION_FAILED_'+code),{code,httpStatus:response.status,retryAttempts:attempt});if(rejected){error.requestAccepted=false;error.retryExhausted=attempt>=RATE_LIMIT_RETRIES;if(retryDelay!==null)error.retryAfterSeconds=Math.ceil(retryDelay/1000);}throw error;}
+   return packet?.result;
+  }
+ };
+ return {request,rpc,authHeaders,recoveryEvents,tool:async(name,input)=>JSON.parse((await rpc('tools/call',{name,arguments:input})).content[0].text)};
+}
+export function safeFailure(error){return {...(Number.isInteger(error.httpStatus)&&error.httpStatus>=100&&error.httpStatus<=599?{httpStatus:error.httpStatus}:{}),...(error.requestAccepted===false?{requestAccepted:false}:{}),...(Number.isInteger(error.retryAttempts)&&error.retryAttempts>=0&&error.retryAttempts<=RATE_LIMIT_RETRIES?{retryAttempts:error.retryAttempts}:{}),...(typeof error.retryExhausted==='boolean'?{retryExhausted:error.retryExhausted}:{}),...(Number.isInteger(error.retryAfterSeconds)&&error.retryAfterSeconds>=1&&error.retryAfterSeconds<=60?{retryAfterSeconds:error.retryAfterSeconds}:{}),code:typeof error.code==='string'&&/^[A-Z_0-9]+$/.test(error.code)?error.code:error.name||'CHECK_FAILED',message:/^(?:MCP_|ISOLATED_|PRIVATE_|INVALID_|REQUIRED_|OUTPUT_)/.test(error.message)?error.message:'A request or assertion failed. Review the last recorded operation; no credentials are included.'};}
 export function setupFailure(error){console.error(JSON.stringify({status:'SETUP_FAILED',error:safeFailure(error),credentialsPrinted:false}));process.exitCode=1;}

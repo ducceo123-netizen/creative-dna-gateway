@@ -185,11 +185,12 @@ export function createOnepageNamedProductSourceResolver(options:ResolverOptions=
     !Number.isInteger(maxSessionBytes)||maxSessionBytes<1||maxSessionBytes>512*1024*1024||
     !Number.isInteger(startInterval)||startInterval<0||startInterval>1000) throw new Error("INVALID_SCAN_CACHE_CONFIG");
   const sessions=new Map<string,ScanSession>();
-  let activeFetches=0,nextStartAt=0,dispatchTimer:ReturnType<typeof setTimeout>|undefined;
+  let activeFetches=0,nextStartAt=0,pendingDispatch=false,dispatchTimer:ReturnType<typeof setTimeout>|undefined;
   const fetchQueue:Array<()=>void>=[];
   const drain=()=>{
     if(dispatchTimer){clearTimeout(dispatchTimer);dispatchTimer=undefined;}
     while(activeFetches<4&&fetchQueue.length) {
+      if(pendingDispatch)return;
       const wait=nextStartAt-performance.now();
       if(wait>0){dispatchTimer=setTimeout(drain,wait);return;}
       fetchQueue.shift()!();
@@ -203,8 +204,17 @@ export function createOnepageNamedProductSourceResolver(options:ResolverOptions=
       const run=()=>{
         if(!waiting)return;waiting=false;if(timer)clearTimeout(timer);
         if(performance.now()>=deadline){reject(new CatalogFailure("CATALOG_CALL_BUDGET_EXHAUSTED"));return;}
-        activeFetches++;nextStartAt=performance.now()+startInterval;
-        Promise.resolve().then(work).then(resolve,reject).finally(()=>{activeFetches--;drain();});
+        activeFetches++;pendingDispatch=startInterval>0;nextStartAt=performance.now()+startInterval;
+        Promise.resolve().then(()=>{
+          // Reservation and deferred dispatch can be separated by event-loop
+          // delay. Pace the next request from this actual dispatch boundary.
+          pendingDispatch=false;
+          if(performance.now()>=deadline)throw new CatalogFailure("CATALOG_CALL_BUDGET_EXHAUSTED");
+          nextStartAt=performance.now()+startInterval;
+          const result=work();
+          drain();
+          return result;
+        }).then(resolve,reject).finally(()=>{activeFetches--;drain();});
       };
       fetchQueue.push(run);
       timer=setTimeout(()=>{

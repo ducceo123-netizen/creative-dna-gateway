@@ -283,3 +283,51 @@ test("shared request pacing applies across sessions and consumes their bounded d
   await Promise.all([resolve(input,fetcher,{concurrency:1,timeoutMs:150}),resolve({...input,brand:"GiftSoul"},fetcher,{concurrency:1,timeoutMs:150})]);
   assert.equal(starts.length,2);assert.ok(starts[1]-starts[0]>=18);
 });
+
+test("deferred dispatch refreshes shared pacing after an event-loop delay without admitting a burst",async t=>{
+  let clock=1000;
+  t.mock.method(performance,"now",()=>clock);
+  t.mock.timers.enable({apis:["setTimeout"]});
+  const settle=async()=>{for(let i=0;i<40;i++)await Promise.resolve();};
+  const resolve=createOnepageNamedProductSourceResolver({requestStartIntervalMs:20});
+  const starts:number[]=[];
+  const fetcher:typeof fetch=async()=>{starts.push(performance.now());return json([]);};
+  const first=resolve(input,fetcher,{concurrency:1,timeoutMs:150});
+  const second=resolve({...input,brand:"GiftSoul"},fetcher,{concurrency:1,timeoutMs:150});
+  // Advance the monotonic clock before any deferred work runs, exactly as an
+  // event-loop stall between slot reservation and the first request would do.
+  clock=1040;await settle();assert.deepEqual(starts,[1040]);
+  t.mock.timers.tick(20);await settle();assert.deepEqual(starts,[1040]);
+  clock=1059;t.mock.timers.tick(19);await settle();assert.deepEqual(starts,[1040]);
+  clock=1060;t.mock.timers.tick(1);await settle();
+  await Promise.all([first,second]);assert.deepEqual(starts,[1040,1060]);
+});
+
+test("a stall between reservations cannot queue two unstarted paced dispatches",async t=>{
+  let clock=1000;t.mock.method(performance,"now",()=>clock);t.mock.timers.enable({apis:["setTimeout"]});
+  const settle=async()=>{for(let i=0;i<40;i++)await Promise.resolve();};
+  const resolve=createOnepageNamedProductSourceResolver({requestStartIntervalMs:20});
+  const starts:number[]=[];const fetcher:typeof fetch=async()=>{starts.push(performance.now());return json([]);};
+  const first=resolve(input,fetcher,{concurrency:1,timeoutMs:150});
+  clock=1040;
+  const second=resolve({...input,brand:"GiftSoul"},fetcher,{concurrency:1,timeoutMs:150});
+  await settle();assert.deepEqual(starts,[1040]);
+  clock=1059;t.mock.timers.tick(19);await settle();assert.deepEqual(starts,[1040]);
+  clock=1060;t.mock.timers.tick(1);await settle();
+  await Promise.all([first,second]);assert.deepEqual(starts,[1040,1060]);
+});
+
+test("deadline before deferred dispatch releases the pending reservation and keeps later sessions live",async t=>{
+  let clock=1000;t.mock.method(performance,"now",()=>clock);t.mock.timers.enable({apis:["setTimeout"]});
+  const settle=async()=>{for(let i=0;i<40;i++)await Promise.resolve();};
+  const resolve=createOnepageNamedProductSourceResolver({requestStartIntervalMs:20});
+  const starts:string[]=[];const fetcher:typeof fetch=async url=>{starts.push(new URL(String(url)).hostname);return json([]);};
+  const expired=resolve(input,fetcher,{concurrency:1,timeoutMs:20});
+  const waiting=resolve({...input,brand:"GiftSoul"},fetcher,{concurrency:1,timeoutMs:150});
+  clock=1040;await settle();
+  const result=await expired;assert.equal(result.status,"IN_PROGRESS");assert.deepEqual(result.issues,["CATALOG_CALL_BUDGET_EXHAUSTED"]);
+  await waiting;assert.deepEqual(starts,["giftsoul.co"]);
+  const later=resolve({...input,brand:"SoulPrise"},fetcher,{concurrency:1,timeoutMs:150});
+  clock=1060;t.mock.timers.tick(20);await settle();await later;
+  assert.deepEqual(starts,["giftsoul.co","soulprise.co"]);
+});

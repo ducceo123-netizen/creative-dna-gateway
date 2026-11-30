@@ -62,6 +62,9 @@ test('anonymous SDK HTTP discovery, job context and actual artifact bytes work i
     assert.equal(health.authRequired, false); assert.equal(health.publicSandbox, true); assert.equal(health.authMode, 'public-test');
     const init = await f.rpc('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'synthetic-public-client', version: '1' } });
     assert.equal(init.response.status, 200); assert.match(init.packet.result.instructions, /shared test data/); assert.match(init.packet.result.instructions, /not a verified person/);
+    assert.equal(init.packet.result.serverInfo.version, '0.5.0');
+    assert.match(init.packet.result.instructions, /429.*never permits independent HTML/);
+    assert.match(init.packet.result.instructions, /complete desktop and mobile pages before overall QC/);
     const discovery = await f.rpc('tools/list');
     const names = discovery.packet.result.tools.map((tool: any) => tool.name);
     assert.equal(names.length, 17); assert.equal(new Set(names).size, 17);
@@ -200,16 +203,103 @@ test('public approvals require exact current hashes and QC, and record an anonym
   } finally { await f.close(); }
 });
 
-test('anonymous requests share a bounded rate budget without consuming the private principal budget', async () => {
+test('invalid anonymous traffic cannot consume protocol or context capacity and forwarded IPs do not evade limits', async () => {
   const f = await setup();
   try {
-    for (let i = 0; i < 120; i++) {
+    for (let i = 0; i < 30; i++) {
       const response = await fetch(f.origin + '/missing', { headers: { 'X-Forwarded-For': `192.0.2.${i % 250 + 1}` } });
       assert.equal(response.status, 404); await response.body?.cancel();
     }
-    const limited = await f.rpc('tools/list');
-    assert.equal(limited.response.status, 429); assert.deepEqual(limited.packet, { error: 'RATE_LIMIT' });
+    const limited = await fetch(f.origin + '/missing', { headers: { 'X-Forwarded-For': '198.51.100.1' } });
+    assert.equal(limited.status, 429);
+    const error = (await limited.json()).error;
+    assert.equal(error.code, 'RATE_LIMIT'); assert.equal(error.scope, 'public_other');
+    assert.equal(error.requestAccepted, false); assert.equal(error.retryable, true);
+    assert.equal(error.recovery.mayBypassCanonical, false); assert.equal(error.recovery.canonicalRulesRequired, true);
+    assert.equal(limited.headers.get('x-uid-request-accepted'), 'false');
+    assert.ok(Number(limited.headers.get('retry-after')) >= 1 && Number(limited.headers.get('retry-after')) <= 60);
+    assert.equal((await f.rpc('tools/list')).response.status, 200);
+    const job = payload(await f.call('onepage_start', startArgs('independent-context')));
+    const context = await f.call('onepage_get_stage_context', { jobId: job.jobId });
+    assert.equal(context.response.status, 200); assert.ok(payload(context).receipt.bundleHash);
     assert.equal((await f.rpc('tools/list', {}, f.privateAuthorization)).response.status, 200);
     assert.equal((await fetch(f.origin + '/healthz')).status, 200);
+  } finally { await f.close(); }
+});
+
+test('a busy public job cannot block another job and a denied context mutation never runs', async () => {
+  const f = await setup();
+  try {
+    const a = payload(await f.call('onepage_start', startArgs('busy-context-a')));
+    const b = payload(await f.call('onepage_start', startArgs('busy-context-b')));
+    for (let i = 0; i < 60; i++) assert.equal((await f.call('onepage_get_state', { jobId: a.jobId })).response.status, 200);
+    const before = f.store.read(PUBLIC_TEST_OWNER, a.jobId);
+    const limited = await f.call('onepage_get_stage_context', { jobId: a.jobId });
+    assert.equal(limited.response.status, 429);
+    assert.equal(limited.packet.error.scope, 'job_context');
+    assert.equal(limited.packet.error.requestAccepted, false);
+    assert.deepEqual(f.store.read(PUBLIC_TEST_OWNER, a.jobId), before);
+    const other = await f.call('onepage_get_stage_context', { jobId: b.jobId });
+    assert.equal(other.response.status, 200); assert.ok(payload(other).receipt.bundleHash);
+    // Bytes use a separate allowance; stage-rule throttling cannot prevent retrieval of existing evidence.
+    const bytes = await pixels();
+    const stored = f.store.putArtifact(PUBLIC_TEST_OWNER, a.jobId, bytes, 'image/png');
+    const download = await fetch(f.origin + '/v2/jobs/' + a.jobId + '/artifacts/' + stored.sha256);
+    assert.equal(download.status, 200); assert.deepEqual(Buffer.from(await download.arrayBuffer()), bytes);
+    assert.equal((await f.rpc('tools/list', {}, f.privateAuthorization)).response.status, 200);
+  } finally { await f.close(); }
+});
+
+test('malformed and oversized public MCP bodies use only invalid-traffic capacity before bounded429 recovery', async () => {
+  const f = await setup();
+  try {
+    const oversized = JSON.stringify({ value: 'x'.repeat(2 * 1024 * 1024) });
+    for (let i = 0; i < 30; i++) {
+      const response = await fetch(f.origin + '/api/mcp', { method: 'POST', headers: { 'Content-Type': 'application/json', Accept: 'application/json, text/event-stream' }, body: i === 15 ? oversized : '{' });
+      assert.equal(response.status, i === 15 ? 413 : 400);
+      assert.deepEqual(await response.json(), { error: 'INVALID_OR_OVERSIZED_REQUEST' });
+    }
+    const denied = await fetch(f.origin + '/api/mcp', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{' });
+    assert.equal(denied.status, 429); assert.equal(denied.headers.get('x-uid-request-accepted'), 'false');
+    const rejection = (await denied.json()).error;
+    assert.equal(rejection.code, 'RATE_LIMIT'); assert.equal(rejection.scope, 'public_other'); assert.equal(rejection.requestAccepted, false); assert.equal(rejection.retryable, true);
+    assert.equal(Number(denied.headers.get('retry-after')), Math.ceil(rejection.retryAfterMs / 1000));
+    assert.equal(f.calls(), 0);
+    assert.equal((await f.rpc('tools/list')).response.status, 200);
+    const started = payload(await f.call('onepage_start', startArgs('context-after-parser-errors')));
+    const context = await f.call('onepage_get_stage_context', { jobId: started.jobId });
+    assert.equal(context.response.status, 200); assert.ok(payload(context).receipt.bundleHash);
+    assert.equal(f.calls(), 1);
+  } finally { await f.close(); }
+});
+
+test('JSON-RPC batches are rejected before any public or private compiler call or job mutation', async () => {
+  const f = await setup();
+  try {
+    for (const authorization of [undefined, f.privateAuthorization]) {
+      const owner = authorization ? privateOwner : PUBLIC_TEST_OWNER;
+      for (const protocol of ['2025-06-18', '2024-11-05']) {
+        const keys = [0, 1].map(index => `blocked-batch-${authorization ? 'private' : 'public'}-${protocol}-${index}`);
+        const body = keys.map((key, index) => ({ jsonrpc: '2.0', id: index + 1, method: 'tools/call', params: { name: 'onepage_start', arguments: startArgs(key) } }));
+        const response = await fetch(f.origin + '/api/mcp', {
+          method: 'POST', headers: { 'Content-Type': 'application/json', Accept: 'application/json, text/event-stream', 'MCP-Protocol-Version': protocol, ...(authorization ? { Authorization: authorization } : {}) }, body: JSON.stringify(body),
+        });
+        assert.equal(response.status, 400); assert.deepEqual(await response.json(), { error: 'MCP_BATCH_NOT_SUPPORTED' });
+        assert.equal(f.calls(), 0);
+        for (const key of keys) assert.equal(f.store.findByKey(owner, key), undefined);
+      }
+    }
+    const started = payload(await f.call('onepage_start', startArgs('single-call-still-supported')));
+    assert.ok(started.jobId); assert.equal(f.calls(), 1);
+    const before = f.store.read(PUBLIC_TEST_OWNER, started.jobId);
+    const mixed = await fetch(f.origin + '/api/mcp', {
+      method: 'POST', headers: { 'Content-Type': 'application/json', Accept: 'application/json, text/event-stream', 'MCP-Protocol-Version': '2025-06-18' },
+      body: JSON.stringify([
+        { jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'onepage_get_stage_context', arguments: { jobId: started.jobId } } },
+        { jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'onepage_revision', arguments: { jobId: started.jobId, revision: before.storageRevision, scope: 'cancel', reason: 'Synthetic rejected batch.' } } },
+      ]),
+    });
+    assert.equal(mixed.status, 400); await mixed.body?.cancel();
+    assert.deepEqual(f.store.read(PUBLIC_TEST_OWNER, started.jobId), before); assert.equal(f.calls(), 1);
   } finally { await f.close(); }
 });

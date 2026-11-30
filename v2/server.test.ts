@@ -11,10 +11,11 @@ import { OBSERVED_EXECUTION } from './rules.ts';
 import sharp from '../tools/creative-quality/sharp.ts';
 import { writeStoredZip, readStoredZip } from './delivery-zip.ts';
 import { PROTOCOL_VERSION_META_KEY, CLIENT_INFO_META_KEY, CLIENT_CAPABILITIES_META_KEY } from '@modelcontextprotocol/server';
+import { CanonicalReadError } from './compiler.ts';
 function fixture(input:any){return {resolved:{brand:input.brand,branch:'onepage-system'},dynamic_job:{source_url:input.source_url,source_type:input.source_type},execution:[...OBSERVED_EXECUTION],assets:[{slot:'banner_desktop',size:'2560x960'}],hard_gates:{product_physical_truth:'HARD'},creative_quality_contract:{status:'COMPILED',errors:[],rules:[{id:'synthetic:1',instruction:'Synthetic transport fixture. Never use as production creative knowledge.',sources:[],scope:{brands:[input.brand]}}]},research_validation:{status:'AWAITING_RESEARCH'}};}
-async function setup(){
+async function setup(compileOverride?:(input:any)=>Promise<any>){
  const store=new SqliteStore(':memory:');let compilerCalls=0;
- const orchestrator=new OnepageOrchestrator({store,artifacts:{get:(o,j,h)=>store.getArtifact(o,j,h),put:(o,j,b,m)=>store.putArtifact(o,j,b,m)},compile:async input=>{compilerCalls++;return fixture(input);},baselineCommit:BASELINE_COMMIT});
+ const orchestrator=new OnepageOrchestrator({store,artifacts:{get:(o,j,h)=>store.getArtifact(o,j,h),put:(o,j,b,m)=>store.putArtifact(o,j,b,m)},compile:async input=>{compilerCalls++;return compileOverride?compileOverride(input):fixture(input);},baselineCommit:BASELINE_COMMIT});
  const tokens={a:'uidv2_'+randomBytes(32).toString('base64url'),b:'uidv2_'+randomBytes(32).toString('base64url')};
  const verify=testTokenVerifier(Object.entries(tokens).map(([k,v])=>({tokenSha256:hash(v),owner:'tenant:'+k,subject:'user:'+k,role:'operator'})));
  const deps={orchestrator,store,verify,origin:'http://127.0.0.1'};
@@ -30,6 +31,26 @@ async function setup(){
  return {store,orchestrator,tokens,origin,rpc,close,calls:()=>compilerCalls};
 }
 function payload(result:any){return JSON.parse(result.packet.result.content[0].text);}
+test('canonical dependency failure remains a recoverable tool error, never an admission-safe replay or partial job',async()=>{
+ let blocked=true;
+ const f=await setup(async input=>{if(blocked)throw new CanonicalReadError('CANONICAL_READ_HTTP_429',429,429,true,45_000,2);return fixture(input);});
+ try{
+  const input={brand:'pawfecthouse',brief:'Synthetic canonical recovery only',sourceUrl:'https://pawfecthouse.com/products/synthetic-test',idempotencyKey:'canonical-recovery',capabilities:{artifactTransfer:true,imageInspection:true}};
+  const failed=await f.rpc('tools/call',{name:'onepage_start',arguments:input});
+  assert.equal(failed.response.status,200);assert.equal(failed.packet.result.isError,true);
+  const error=payload(failed).error;
+  assert.equal(error.code,'CANONICAL_READ_HTTP_429');assert.equal(error.status,429);assert.equal(error.upstreamStatus,429);
+  assert.equal(error.retryable,true);assert.equal(error.retryAfterMs,45_000);assert.equal(error.attempts,2);
+  assert.equal(error.recovery.mayBypassCanonical,false);assert.equal(error.recovery.canonicalRulesRequired,true);
+  assert.equal(error.requestAccepted,undefined);assert.equal(failed.response.headers.get('x-uid-request-accepted'),null);
+  blocked=false;
+  const created=payload(await f.rpc('tools/call',{name:'onepage_start',arguments:input}));
+  const resumed=payload(await f.rpc('tools/call',{name:'onepage_start',arguments:input}));
+  assert.equal(created.jobId,resumed.jobId);assert.equal(created.storageRevision,0);assert.equal(f.calls(),2);
+  const context=payload(await f.rpc('tools/call',{name:'onepage_get_stage_context',arguments:{jobId:created.jobId}}));
+  assert.equal(context.coverage.requiredRuleIds.length,1);assert.ok(context.receipt.bundleHash);
+ }finally{await f.close();}
+});
 test('exact lookup batching preserves values, rejects ambiguous selectors and uses the existing owner boundary',async()=>{
  const f=await setup();try{
   const args={brand:'pawfecthouse',brief:'Synthetic batch lookup mechanics.',sourceUrl:'https://pawfecthouse.com/products/synthetic-test',idempotencyKey:'lookup-batch',capabilities:{artifactTransfer:true,imageInspection:false}};
