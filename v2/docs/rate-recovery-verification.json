@@ -1,0 +1,420 @@
+{
+  "schemaVersion": "uid-brands-v2.rate-recovery-handover-verification/1",
+  "status": "PASS",
+  "verificationScope": "technical tests, isolated deployment, canonical retrieval and artifact integrity; not creative acceptance",
+  "release": "rate-recovery",
+  "createdAt": "2026-11-30T08:50:04.394385+00:00",
+  "endpoint": "https://uid-brands-architecture-v2-test.onrender.com/api/mcp",
+  "deployedSourceCommit": "d2b6900711b0e2a36cefe31325bf6fe687819514",
+  "deployId": "dep-dc6jg067bikc73elich0",
+  "deployedAt": "2026-11-30T15:48:40+07:00",
+  "serverVersion": "0.5.0",
+  "pluginVersion": "0.6.0",
+  "nativeAuthentication": "none",
+  "sharedPublicSandbox": true,
+  "identityVerified": false,
+  "tests": {
+    "tests": 323,
+    "passed": 323,
+    "failed": 0,
+    "logSha256": "5994d45030d9f70812709b103503afd6a1f2dfca0128cbb0b905bf6d1a755281"
+  },
+  "offlineKitTests": {
+    "tests": 17,
+    "passed": 17,
+    "failed": 0,
+    "logSha256": "8181d0ea662f9359e02166d7c03346848085eea473ba60bd03fbce5fdfccab2f"
+  },
+  "checks": {
+    "tests": "PASS",
+    "kitTests": "PASS",
+    "lint": "PASS",
+    "build": "PASS",
+    "liveSmoke": "PASS",
+    "isolation": "PASS",
+    "rateLimitRecovery": "PASS"
+  },
+  "reproduction": {
+    "scope": "offline local HTTP",
+    "tests": 1,
+    "passed": 1,
+    "cloudStressRequests": 0,
+    "previousSharedAnonymousLimitPerMinute": 120,
+    "exactUserIncidentCauseEstablished": false
+  },
+  "recoveryContract": {
+    "rpcRequiresExplicitPreAdmissionRejection": true,
+    "sameSerializedRequest": true,
+    "maxRetries": 3,
+    "maxWaitPerRetryMs": 60000,
+    "ambiguousMutationsAutoRetried": false,
+    "upstreamCanonicalReadMaxAttempts": 2,
+    "upstreamTotalDeadlineMs": 90000,
+    "canonicalRulesRequired": true,
+    "mayBypassCanonical": false
+  },
+  "liveVerification": {
+    "smoke": "PASS",
+    "existingJobAndBytesRecovery": "PASS",
+    "canonicalContextRetrieval": "PASS",
+    "isolation": "PASS",
+    "liveRateLimitStressTest": "NOT_RUN",
+    "tools": 17,
+    "canonicalSteps": 23
+  },
+  "releaseEvidenceSha256": "2376beaaeeb0ab9be4e0c8a735b8df5a6b600d350a0ad263e5da0f4da11fb20a",
+  "evidence": [
+    {
+      "role": "build",
+      "sha256": "1d71461c4ecf6541861415b34431e8af5c577a262711b07a8015eba5477f1604",
+      "bytes": 241
+    },
+    {
+      "role": "isolation",
+      "sha256": "50c6e2c23143e92fb9dbcadeda35cb3e34d70565b0ad776ae856d854fc250df7",
+      "bytes": 3669
+    },
+    {
+      "role": "kitTests",
+      "sha256": "8181d0ea662f9359e02166d7c03346848085eea473ba60bd03fbce5fdfccab2f",
+      "bytes": 1924
+    },
+    {
+      "role": "lint",
+      "sha256": "2cec8dd9d53ef6523cc32e84eb68fae0d2f5a3b6e13dffd4ec5062bf06c64532",
+      "bytes": 74
+    },
+    {
+      "role": "liveContext",
+      "sha256": "694a33f14b6e11c0543ace61c3a30526220efc0355945b7b83d75549eb3b0992",
+      "bytes": 1883
+    },
+    {
+      "role": "liveRecovery",
+      "sha256": "510f6faeaebcaeff4bfb3c4ed7e35c0d4cd1a632da0b3b59e6f68a1d61a8dec3",
+      "bytes": 1694
+    },
+    {
+      "role": "liveSmoke",
+      "sha256": "a25a013c0efd616c690ad7be28400ca79a2a0b3b9d0db43974d954e9009e3bdf",
+      "bytes": 6626
+    },
+    {
+      "role": "preflight",
+      "sha256": "2509a5050e53bad3d9053d090464a1e9c3da1e872ee0e50e3dd0b3053e670dcd",
+      "bytes": 2684
+    },
+    {
+      "role": "tests",
+      "sha256": "5994d45030d9f70812709b103503afd6a1f2dfca0128cbb0b905bf6d1a755281",
+      "bytes": 35536
+    }
+  ],
+  "limitations": {
+    "gptConnectionVerified": false,
+    "fullOnepageGptWorkflowVerified": false,
+    "realProductFullPageVisualQaVerified": false,
+    "creativeEoVerified": false,
+    "blindedOutcomeAB": "NOT_RUN",
+    "actualModelTokens": null,
+    "modelCost": null,
+    "endToEndOnepageLatency": "NOT_MEASURED",
+    "workspacePluginInstalled": false
+  },
+  "productionWrites": false,
+  "credentialsRead": false,
+  "credentialsPackaged": false,
+  "privateBaselinesRead": false,
+  "jobIdentifiersPublished": false,
+  "html": "v2-rate-recovery-report.html",
+  "kitArchive": "uid-brands-v2-test-kit.zip",
+  "kitSha256": "2bf2377746d2e5678664a368fc77c2d1dcd2ec72658e300a119a1a56b6d9b79d",
+  "kitBytes": 133426,
+  "outerEntries": 14,
+  "pluginArchive": "uid-brands-v2-test-plugin.zip",
+  "pluginSha256": "38e54cd4279dcb8cfc945fcc473fcdfb4fc3d4a5beac984006ca6cbd33546d70",
+  "pluginEntries": 5,
+  "testKitSourcesMatched": 8,
+  "rollbackSourceCommit": "ef29df23de7d7e643ee42ab11434681746aac199",
+  "previousPublicKit": "previous-public-kit/b5de81c14e479331",
+  "oldAcceptanceReportsModified": false,
+  "oldPublicEvidenceModified": false,
+  "historicalReportsUnchanged": [
+    {
+      "path": "acceptance-report.html",
+      "sha256": "be3fc89ddbb32803c4e0aa43f3dc12c1816ef097a392f10a0eaea727a86a322f"
+    },
+    {
+      "path": "acceptance-report.json",
+      "sha256": "cb6da785392ae7f77399b9bb6256596c8c5df6695e0c163bc9e2b0f56291e801"
+    },
+    {
+      "path": "v2-cloud-http-smoke.json",
+      "sha256": "bd6b7b3b75d128c65fe9cc84cb854124b53d820a6bf70b82649b6b64e652e8e2"
+    },
+    {
+      "path": "v2-comprehensive-build.log",
+      "sha256": "376b2edf342fb32172054b03f7f4df6ca6e3c7ca544589a6e2ac3d30dd56af9e"
+    },
+    {
+      "path": "v2-comprehensive-isolation.json",
+      "sha256": "0973bf28ddcc0e4dc17c54d2ddd45c30f437fe97c383e9cd6e3553d09b44e9ff"
+    },
+    {
+      "path": "v2-comprehensive-kit-tests.log",
+      "sha256": "308a015de121edef9756e882cfb3da4feba9008c88d5902dda272167651a20f2"
+    },
+    {
+      "path": "v2-comprehensive-lint.log",
+      "sha256": "2cec8dd9d53ef6523cc32e84eb68fae0d2f5a3b6e13dffd4ec5062bf06c64532"
+    },
+    {
+      "path": "v2-comprehensive-live-comparison.json",
+      "sha256": "765f7d40984f91a5aacc92864e21d521b033a62627b06c0bec4a03094fd679aa"
+    },
+    {
+      "path": "v2-comprehensive-live-smoke.json",
+      "sha256": "41aa54de1a752739ee107b165860dab28a9e0de416fcad7350841c71e13d993c"
+    },
+    {
+      "path": "v2-comprehensive-local-checks.json",
+      "sha256": "1b051f25e74689bd32ee2bc03acefc8c9f24e410c235e7900e5566d80a256a2a"
+    },
+    {
+      "path": "v2-comprehensive-offline-benchmark.json",
+      "sha256": "3470ca80e9ff916be95b8b6324eaff5b947386da57d438bf541648dac200b563"
+    },
+    {
+      "path": "v2-comprehensive-report.html",
+      "sha256": "3045966e614527ee99c008e2098dacc172be9f5a1f5627ea7c58479109a5b25b"
+    },
+    {
+      "path": "v2-comprehensive-tests.log",
+      "sha256": "e536bf0227456e4f50d2dea9a5fa8b830cd7785851d3f4187c76b4ca57f89ae6"
+    },
+    {
+      "path": "v2-comprehensive-verification.json",
+      "sha256": "98d7fab5b7e60d7018ca4250182aab0c418049c0d3e6161a2d52ce259bd875c8"
+    },
+    {
+      "path": "v2-continuity-build.log",
+      "sha256": "7071c7c7312c7a033bbd5d375fe596cdced8345815d819be4fefd7994f52149a"
+    },
+    {
+      "path": "v2-continuity-db-preflight.json",
+      "sha256": "374d4cbc29072222eb9c41d69a4967c9d9c10b4ea4bce7c33285889fb242f9fc"
+    },
+    {
+      "path": "v2-continuity-deployment.json",
+      "sha256": "f95c8a716c283cab54eccbc03f260be59931c7bc868301021524d25e4a0aea6c"
+    },
+    {
+      "path": "v2-continuity-independent-audit.json",
+      "sha256": "7a50b2285e7abd31702f779c4054a0700716ba29e40b1ff1a2ea7347eb57ec78"
+    },
+    {
+      "path": "v2-continuity-isolation.json",
+      "sha256": "f1e955765ecd8ad50f192149e480305d2ba6d41700c8cca1a241934703285f5c"
+    },
+    {
+      "path": "v2-continuity-kit-tests.log",
+      "sha256": "6644cfe5367b60b00cb024fbb2167ffe6712882b98ccea4c095e745fd60c5635"
+    },
+    {
+      "path": "v2-continuity-lint.log",
+      "sha256": "2cec8dd9d53ef6523cc32e84eb68fae0d2f5a3b6e13dffd4ec5062bf06c64532"
+    },
+    {
+      "path": "v2-continuity-live-comparison.json",
+      "sha256": "327047df7742776798fe9c25edd03d3f89b5487fb5815bf3b7f52f7ea5e5f92f"
+    },
+    {
+      "path": "v2-continuity-live-compiler.json",
+      "sha256": "526e5d4fd2d9e3e964d605ca9967b733fa56fedbb98e8fd31f6c658a081eea6a"
+    },
+    {
+      "path": "v2-continuity-live-named-source.json",
+      "sha256": "cdc95220258fd985a70507b87da1f61d5610076a3c270ee7a19a48453094e16c"
+    },
+    {
+      "path": "v2-continuity-live-smoke.json",
+      "sha256": "1ca16197f587b55a60edb5e7990083895fa910d0c64af63394189f1840ef195a"
+    },
+    {
+      "path": "v2-continuity-local-mcp.json",
+      "sha256": "3b7b96620bd711b6f624274c98bf9d04308be159d80e70a1a6f2ea1e3ed1aa1c"
+    },
+    {
+      "path": "v2-continuity-preflight.json",
+      "sha256": "86d7cf77d7c9d2a54fec671abd3d0255411a3249a8464908d855b9e21282bf12"
+    },
+    {
+      "path": "v2-continuity-report.html",
+      "sha256": "1783fd40fa8c1052a4dafe10be20a9138e01eaaa7f5bd85c38dad43f1bd92d66"
+    },
+    {
+      "path": "v2-continuity-storage-preflight.json",
+      "sha256": "8574f7a7778125c964246d4a3d04b12e95b7963a50498c9b9b51a1d5e2e284dd"
+    },
+    {
+      "path": "v2-continuity-tests.log",
+      "sha256": "e03d8121fcc4c0d158424b360f0e211eff38ecb1058f77ea69e286e431a3091e"
+    },
+    {
+      "path": "v2-continuity-verification.json",
+      "sha256": "a531e00199b976a74ab54ed9ae6c10faa288f919edd24f442822994b1645b1bf"
+    },
+    {
+      "path": "v2-current-comparison.json",
+      "sha256": "2e5f93fc9a462f865ebe1a2bc15abb182d9e730164a7a5be604c099a63548693"
+    },
+    {
+      "path": "v2-current-readiness-audit.json",
+      "sha256": "eb27387bc7d26f620ad12425e0c8a5cab0af9adca970a3c07cafa76f7aaf06d0"
+    },
+    {
+      "path": "v2-final-build.log",
+      "sha256": "3364695cf2de705badd0b5d2f39d10cdec1df4401c0a2ebc043d2ab5cd237709"
+    },
+    {
+      "path": "v2-final-lint.log",
+      "sha256": "2cec8dd9d53ef6523cc32e84eb68fae0d2f5a3b6e13dffd4ec5062bf06c64532"
+    },
+    {
+      "path": "v2-final-render-isolation.json",
+      "sha256": "06f16cd14ec5c97ba45f5f3a929a7896d95cd7ba44eb4b1951baddfb002eae9e"
+    },
+    {
+      "path": "v2-final-tests.log",
+      "sha256": "66748f8b172756bead74362053cdec05627baddfa1c1cd1aab3bcf11f9e15f75"
+    },
+    {
+      "path": "v2-final-verification.json",
+      "sha256": "69ec838d70b4136ce465a9231eabecdbaea56617c46e2e4f1c1916e96fd6df5d"
+    },
+    {
+      "path": "v2-history-compaction-verification.json",
+      "sha256": "fb828bea34fc6992d9f8432f7501480495b0bb7f8edc9745740c262881bee456"
+    },
+    {
+      "path": "v2-history-live-inserts.json",
+      "sha256": "534cfacb02b5a24f1f41587ed02b53e5853ef90f82cc8d968df634d5273b8672"
+    },
+    {
+      "path": "v2-live-compiler-check.json",
+      "sha256": "05afe046d3bf29fca2aa740971add6473c6da86df34fffe7cac15ea7bbfe17fe"
+    },
+    {
+      "path": "v2-negative-production-auth.json",
+      "sha256": "aac8c73cef9b1d9b7b82dfa76b381bd2ecf276c9573afbeebefcb8b4d77f6a74"
+    },
+    {
+      "path": "v2-nested-context-benchmark.json",
+      "sha256": "23c0c2dac4261841448e1e43f4b917f5289d3a2befedd8285078379f24656ab9"
+    },
+    {
+      "path": "v2-optimization-build.log",
+      "sha256": "f3e45ddc0e98907e207a7cbd54384fca390ea976f658a12088bec68a1b808825"
+    },
+    {
+      "path": "v2-optimization-isolation.json",
+      "sha256": "fd9393b7c3868f27cbfbfb0195c598d696ec3ecdb89b23f46e4a848f870e2bb1"
+    },
+    {
+      "path": "v2-optimization-kit-tests.log",
+      "sha256": "9973b8c0a010505cc134530d5f68dd5eed53a6f375a2557a915306c8d699b872"
+    },
+    {
+      "path": "v2-optimization-lint.log",
+      "sha256": "2cec8dd9d53ef6523cc32e84eb68fae0d2f5a3b6e13dffd4ec5062bf06c64532"
+    },
+    {
+      "path": "v2-optimization-live-before.json",
+      "sha256": "e4392ecb2215efae7256eb026a73a7f8049a4c45e8a3baa63a7dd39d42002230"
+    },
+    {
+      "path": "v2-optimization-live-comparison.json",
+      "sha256": "c51a9588fc7d4d10044def897fea55cadc13a959744f1da19e7592321e04cbe1"
+    },
+    {
+      "path": "v2-optimization-live-smoke.json",
+      "sha256": "2a007d551cc3cafda25df4dc6e76446cf09f4684ded46d14b516b04720f671f9"
+    },
+    {
+      "path": "v2-optimization-local-checks.json",
+      "sha256": "1158f98b95c54bef906f5650715ca3af7ce1315e377e88852ec840ede174c743"
+    },
+    {
+      "path": "v2-optimization-offline-benchmark.json",
+      "sha256": "b3767ce169ec38d7b98fbb8bf43a6d5d260e654daaeba5a73ab0defe748c3e8a"
+    },
+    {
+      "path": "v2-optimization-report.html",
+      "sha256": "1709194684f6e8eac9d8e55eea2352c27ebfec910a29c7c9f46fba2bdd2ab7e3"
+    },
+    {
+      "path": "v2-optimization-tests.log",
+      "sha256": "faa049bfd9cd34a53e38404964843d774383be60fcb77e2df894f7b811ab93a2"
+    },
+    {
+      "path": "v2-optimization-verification.json",
+      "sha256": "699c3a05990f3a4c310bf89a6be86e877baf32274c6038efb9f016b93b7cab00"
+    },
+    {
+      "path": "v2-payload-benchmark.json",
+      "sha256": "7c5e45546668d96cd80ae092c9da8d12253afea957854e5b7e7d7ced9dc25518"
+    },
+    {
+      "path": "v2-postgres-cloud-smoke.json",
+      "sha256": "cb9bd57a8d1ad45e8d0e7812cb8fbed5e49c35f5e9fc215f194c36594a01f98e"
+    },
+    {
+      "path": "v2-public-access-build.log",
+      "sha256": "bf99eb53fd68f509b1c3fd2228fa657a9da59e17471cc8263eccf18a7c1ba4df"
+    },
+    {
+      "path": "v2-public-access-isolation.json",
+      "sha256": "7bb391e82f41f18c6c637e12ec58ec1694147e0ca08589eb84e7d371b8574ff3"
+    },
+    {
+      "path": "v2-public-access-lint.log",
+      "sha256": "2cec8dd9d53ef6523cc32e84eb68fae0d2f5a3b6e13dffd4ec5062bf06c64532"
+    },
+    {
+      "path": "v2-public-access-live-smoke.json",
+      "sha256": "06719e9b46da2919a507910c55380ca6b42eaf433af199a9ed87c426bb9881e9"
+    },
+    {
+      "path": "v2-public-access-tests.log",
+      "sha256": "c8806f2693d4476b325a82d65f7bc0fa580561aca957e67c3505b21880bd3b77"
+    },
+    {
+      "path": "v2-public-http-smoke.json",
+      "sha256": "822f072c7f1f2408bb014da3a014b9fc29d81c9be8b4d0381f81472ee8ab8d4d"
+    },
+    {
+      "path": "v2-public-kit-tests.log",
+      "sha256": "d5c97a197f4a80b27ea06f9bcb9bb0d7c8b6a1795e62aa2a56d9a75d39bf860b"
+    },
+    {
+      "path": "v2-public-restart-smoke.json",
+      "sha256": "3bc79041f865541d80dbb3c9f646ef8baf7c5b185786bf201d60dc233ca5c55c"
+    },
+    {
+      "path": "v2-public-schema-benchmark.json",
+      "sha256": "ee3fb7e35b1d1396d1dc4a610d3cb2fef691a5f146636f57634b02c0e483b61c"
+    },
+    {
+      "path": "v2-schema-benchmark.json",
+      "sha256": "0703ad36d091e8baa5622b6cd51d1510cacc2d0f6774c162b6d8e15b37f5d02d"
+    },
+    {
+      "path": "v2-submission-reuse-benchmark.json",
+      "sha256": "9d08804a346afc6a3504af5c9db22a8388b3aba112b0f67ffddcfa1d4a6ba6b1"
+    },
+    {
+      "path": "v2-test-kit-live-smoke.json",
+      "sha256": "01eb661e222afe003eea4413dc09f8ca2c055db81fa0e6bcf797ffa608826e83"
+    }
+  ]
+}
