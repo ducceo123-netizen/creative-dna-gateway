@@ -15,9 +15,15 @@ An exactly repeated research or content-plan submission first performs a fresh c
 
 Stage-context transport also deduplicates exactly equal GTK/FAQ template metadata already present in the same response. A bounded manifest identifies each value by JSON pointer and hash; expansion reconstructs the original full context exactly. All rules and source values remain available in that response, and `detail: full` keeps the ordinary representation.
 
+## Lossless audit history storage
+
+Predeployment testing found the 128 MiB PostgreSQL application quota at 99.7% usage, preventing new jobs. Public job history consumed approximately 103 MB because every revision stored another complete snapshot. `history-codec.ts` adds bounded gzip encoding with an explicit version, exact UTF-8 byte count and SHA-256. Every encoded history document must reconstruct the original string exactly; incompressible records remain plain. Current job documents and idempotency receipts stay plain JSON.
+
+New PostgreSQL history inserts account for their actual stored bytes. Existing history can be compacted by separately reviewed maintenance against the isolated public owner with a backup, the same quota lock, exact row comparison and transactional byte accounting. Runtime history access remains append-only. This changes storage representation only: rows, revisions, content, canonical rules, assets and owner boundaries remain intact. No database schema, privilege or quota increase is required. Existing pruning uses stored byte lengths, and the previous application does not read history documents during normal execution.
+
 ## Validation and limits
 
-Local validation: 293 tests, 8 standalone test-kit tests, TypeScript lint and build passed. Coverage includes source authority, bounded recovery, old/new compiler compatibility, execution scopes, approval boundaries, concurrent no-op submissions, corrupted artifacts, fresh package guards, and strict context reconstruction.
+Local validation: 297 tests, 8 standalone test-kit tests, TypeScript lint and build passed. Coverage includes source authority, bounded recovery, old/new compiler compatibility, execution scopes, approval boundaries, concurrent no-op submissions, corrupted artifacts, fresh package guards, and strict context reconstruction.
 
 Thirty captured real contexts across the three brands save an additional 171,570 JSON bytes in aggregate compared with coverage-only compaction. This measures transport bytes, not model tokens or cost. The synthetic reuse benchmark checks content/artifact retention with real stored image bytes and fresh compilation on every submission; its local timing is not end-to-end Onepage latency.
 

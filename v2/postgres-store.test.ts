@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import { PGlite } from '@electric-sql/pglite';
 import { PgStore, migratePgStore, readPgConnectionConfig, type PgPoolLike, type PgClientLike } from './postgres-store.ts';
 import { hash, V2Error } from './core.ts';
+import { HISTORY_PREFIX, encodeHistoryDocument, decodeHistoryDocument } from './history-codec.ts';
 
 /** PGlite is real PostgreSQL SQL/RLS/transactions in one WASM connection. This
  * pool adapter queues checkouts to model its single-connection constraint; it
@@ -23,6 +24,32 @@ class LocalPools {
   async admin(sql:string,values?:any[]){const c=await this.connect(true);try{return await c.query(sql,values);}finally{c.release();}}
 }
 const code=(expected:string)=>(error:unknown)=>error instanceof V2Error&&error.code===expected;
+
+test('history-only compression preserves plain current jobs/receipts, exact quota, rollback and mixed-history expiry',async()=>{
+ const db=new PGlite(),pools=new LocalPools(db);try{
+  await migratePgStore(pools.pool(true));const store=new PgStore(pools.pool()),owner='tenant:compression';
+  const job=await store.create(owner,'compress','hash',{text:'Verified Unicode canonical rules 你好. '.repeat(4000),count:0});
+  const initial=(await pools.admin('SELECT document FROM uid_brands_v2.history WHERE job=$1',[job.jobId])).rows[0].document;
+  assert.ok(initial.startsWith(HISTORY_PREFIX));assert.deepEqual(JSON.parse(decodeHistoryDocument(initial)),job);
+  // Simulate an existing uncompressed revision from the previously deployed runtime.
+  const legacy=decodeHistoryDocument(initial),delta=Buffer.byteLength(legacy)-Buffer.byteLength(initial);
+  await pools.admin('UPDATE uid_brands_v2.history SET document=$1 WHERE job=$2',[legacy,job.jobId]);await pools.admin('UPDATE uid_brands_v2.store_usage SET bytes=bytes+$1',[delta]);
+  const op={key:'revision','requestHash':'exact-operation'};
+  const updated=await store.update(owner,job.jobId,0,j=>({...j,count:1}),op);
+  const current=(await pools.admin('SELECT document FROM uid_brands_v2.jobs WHERE id=$1',[job.jobId])).rows[0].document;
+  const receipt=(await pools.admin('SELECT document FROM uid_brands_v2.receipts WHERE job=$1',[job.jobId])).rows[0].document;
+  assert.equal(current,JSON.stringify(updated));assert.equal(receipt,current);assert.deepEqual(JSON.parse(receipt),updated);
+  const histories=(await pools.admin('SELECT document FROM uid_brands_v2.history WHERE job=$1 ORDER BY revision',[job.jobId])).rows.map(r=>r.document);
+  assert.equal(histories[0],legacy);assert.equal(histories[1],encodeHistoryDocument(current));assert.deepEqual(histories.map(d=>JSON.parse(decodeHistoryDocument(d)).count),[0,1]);
+  const totals=async()=> (await pools.admin('SELECT (SELECT sum(octet_length(document)) FROM uid_brands_v2.jobs)+(SELECT sum(octet_length(document)) FROM uid_brands_v2.history)+(SELECT sum(octet_length(document)) FROM uid_brands_v2.receipts) AS actual,(SELECT bytes FROM uid_brands_v2.store_usage) AS tracked')).rows[0];
+  const counted=await totals();assert.equal(Number(counted.actual),Number(counted.tracked));
+  assert.deepEqual(await store.update(owner,job.jobId,0,()=>{throw Error('Must not repeat');},op),updated);assert.deepEqual(await totals(),counted);
+  await assert.rejects(store.read('tenant:other',job.jobId),code('NOT_FOUND'));
+  const limited=new PgStore(pools.pool(),{maxBytes:Number(counted.tracked)+10});await assert.rejects(limited.update(owner,job.jobId,1,j=>({...j,count:2})),code('STORAGE_LIMIT'));assert.deepEqual(await totals(),counted);assert.deepEqual(await store.read(owner,job.jobId),updated);
+  await assert.rejects(store.update(owner,job.jobId,1,()=>{throw Error('rollback fixture');}),/rollback fixture/);assert.deepEqual(await totals(),counted);
+  await pools.admin('UPDATE uid_brands_v2.jobs SET expires=0 WHERE id=$1',[job.jobId]);assert.equal(await store.pruneExpired(),1);assert.equal(Number((await pools.admin('SELECT bytes FROM uid_brands_v2.store_usage')).rows[0].bytes),0);
+ }finally{await db.close();}
+});
 
 test('PostgreSQL artifact validation permits ZIP above image size while retaining bounded images',async()=>{
  const unavailable:PgPoolLike={connect:async()=>{throw Error('PROBE_CONNECT');},end:async()=>{}};

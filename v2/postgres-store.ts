@@ -4,6 +4,7 @@ import { isIP } from 'node:net';
 import { boundedId, hash, safeJson, V2Error } from './core.ts';
 import { MAX_ZIP_ARCHIVE_BYTES } from './delivery-zip.ts';
 import { artifactBatchHashes, type StoredJob, type OperationKey, type ArtifactReceipt, type StoredArtifact } from './store.ts';
+import { encodeHistoryDocument } from './history-codec.ts';
 
 export interface PgQueryResult { rows: Record<string, any>[]; rowCount?: number | null }
 export interface PgClientLike { query(sql: string, values?: any[]): Promise<PgQueryResult>; release(): void }
@@ -95,9 +96,9 @@ export class PgStore {
     return this.transaction(owner,true,async c=>{
       const old=await this.findRow(c,owner,idempotencyKey,inputHash);if(old)return old;
       const now=Date.now(),record:StoredJob={...safeJson(initial),jobId:randomUUID(),owner,storageRevision:0,createdAt:new Date(now).toISOString(),updatedAt:new Date(now).toISOString(),expiresAt:new Date(now+this.ttlMs).toISOString()};
-      const doc=JSON.stringify(record);await this.allocate(c,Buffer.byteLength(doc)*2);
+      const doc=JSON.stringify(record),history=encodeHistoryDocument(doc);await this.allocate(c,Buffer.byteLength(doc)+Buffer.byteLength(history));
       await c.query(`INSERT INTO ${SCHEMA}.jobs(id,owner,idem,input_hash,revision,expires,document) VALUES($1,$2,$3,$4,$5,$6,$7)`,[record.jobId,owner,idempotencyKey,inputHash,0,now+this.ttlMs,doc]);
-      await c.query(`INSERT INTO ${SCHEMA}.history(job,revision,document) VALUES($1,$2,$3)`,[record.jobId,0,doc]);return safeJson(record);
+      await c.query(`INSERT INTO ${SCHEMA}.history(job,revision,document) VALUES($1,$2,$3)`,[record.jobId,0,history]);return safeJson(record);
     });
   }
   async read(owner:string,id:string):Promise<StoredJob>{return this.transaction(owner,false,c=>this.readRow(c,owner,id));}
@@ -108,10 +109,10 @@ export class PgStore {
       if(!Number.isInteger(expectedRevision)||expectedRevision!==current.storageRevision)throw new V2Error('STALE_REVISION','Job changed; reload state before retrying.',409);
       const mutated=mutation(safeJson(current));if(mutated&&typeof (mutated as any).then==='function')throw new V2Error('ASYNC_MUTATION','Job mutations must be pure synchronous transformations.');
       const next=safeJson(mutated),record:StoredJob={...next,jobId:id,owner,storageRevision:current.storageRevision+1,createdAt:current.createdAt,expiresAt:current.expiresAt,updatedAt:new Date().toISOString()};
-      const doc=JSON.stringify(record);await this.allocate(c,Buffer.byteLength(doc)*(operation?3:2)-Buffer.byteLength(JSON.stringify(current)));
+      const doc=JSON.stringify(record),history=encodeHistoryDocument(doc);await this.allocate(c,Buffer.byteLength(doc)*(operation?2:1)+Buffer.byteLength(history)-Buffer.byteLength(JSON.stringify(current)));
       const changed=await c.query(`UPDATE ${SCHEMA}.jobs SET revision=$1,document=$2 WHERE id=$3 AND owner=$4 AND revision=$5 RETURNING id`,[record.storageRevision,doc,id,owner,expectedRevision]);
       if(changed.rows.length!==1)throw new V2Error('STALE_REVISION','Concurrent job update.',409);
-      await c.query(`INSERT INTO ${SCHEMA}.history(job,revision,document) VALUES($1,$2,$3)`,[id,record.storageRevision,doc]);
+      await c.query(`INSERT INTO ${SCHEMA}.history(job,revision,document) VALUES($1,$2,$3)`,[id,record.storageRevision,history]);
       if(operation)await c.query(`INSERT INTO ${SCHEMA}.receipts(job,operation,request_hash,document) VALUES($1,$2,$3,$4)`,[id,operation.key,operation.requestHash,doc]);return record;
     });
   }
