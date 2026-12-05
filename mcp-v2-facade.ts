@@ -1,0 +1,83 @@
+import { McpServer, ResourceTemplate, type StandardSchemaWithJSON } from '@modelcontextprotocol/server';
+import contract from './mcp-v2-contract.json';
+import { forwardV2Request, V2_MCP_TOOL_NAMES, V2UpstreamTransportError } from './mcp-v2-upstream.ts';
+
+export const MCP_PRIMARY_ORIGIN = 'https://uid-brands-gateway-preview.onrender.com';
+export const MCP_BACKUP_PATH = '/api/mcp-v1';
+export const V2_ARTIFACT_ORIGIN = 'https://uid-brands-architecture-v2-test.onrender.com';
+export const V2_ROUTING_GUIDANCE = 'UID BRANDS PRIMARY: Onepage execution uses the onepage_* V2 tools at this same endpoint. Start a new authorized Onepage with onepage_start; resume an existing V2 job with onepage_get_state. Follow continuation through the complete authorized outcome; research and content are intermediate unless the user requested partial scope. A named product line is sufficient for backend source resolution; do not ask for collection/product URLs before attempting it. Do not use the legacy compile_onepage_job tool as an alternative workflow or create standalone HTML when rules are unavailable. Creative DNA lookup, LDP, Train, launcher and supporting reference/EO tools remain available here with their existing authorization. Use exact tool-returned downloadUrl or uid-v2 resources/read for downloads. For uploads larger than the MCP limit, POST actual bytes to https://uid-brands-architecture-v2-test.onrender.com/v2/jobs/{jobId}/artifacts with the same credential; no credentials are translated. Onepage continues to use shared public test storage with seven-day expiry; anonymous approvals are not verified member identity. Existing V2 private credentials remain separate; V1 member credentials are never downgraded to anonymous. Canonical production data and pending-training behavior remain unchanged.';
+
+export function primaryUsesV2(env: NodeJS.ProcessEnv = process.env) {
+  // The migration branch promotes V2; an explicit v1 value restores primary V1 routing.
+  const value = env.UID_MCP_PRIMARY || 'v2';
+  if (value !== 'v1' && value !== 'v2') throw new Error('UID_MCP_PRIMARY must be v1 or v2');
+  return value === 'v2';
+}
+
+export function combinedInstructions(legacy: string) {
+  return V2_ROUTING_GUIDANCE + '\nONEPAGE V2 CONTRACT: ' + contract.instructions
+    + '\nLEGACY GUIDANCE FOR CREATIVE DNA LOOKUP, LDP, TRAIN, LAUNCHER AND SUPPORTING REFERENCES ONLY (Onepage execution follows the V2 contract above): ' + legacy;
+}
+
+export function createPrimaryAwareServer(useV2: boolean, identity: ConstructorParameters<typeof McpServer>[0], options: ConstructorParameters<typeof McpServer>[1]) {
+  const server = new McpServer(useV2 ? { ...identity, name: 'UID Brands', version: '2.1.0' } : identity,
+    useV2 ? { ...options, instructions: combinedInstructions(options?.instructions || '') } : options);
+  if (useV2) registerV2Discovery(server);
+  return server;
+}
+
+export function registerV2Discovery(server: McpServer) {
+  for (const tool of contract.tools) {
+    // The exact upstream schema is advertised without loading the V2 database,
+    // renderer or credentials into the V1 process. Calls are streamed upstream
+    // before reaching this local registry; accidental local dispatch fails closed.
+    const inputSchema: StandardSchemaWithJSON = { '~standard': {
+      version: 1, vendor: 'uid-v2-discovery',
+      validate: () => ({ issues: [{ message: 'V2_UPSTREAM_DISPATCH_REQUIRED' }] }),
+      jsonSchema: { input: () => tool.inputSchema, output: () => tool.inputSchema },
+    } };
+    server.registerTool(tool.name, { description: tool.description, annotations: tool.annotations, inputSchema },
+      async () => ({ isError: true, content: [{ type: 'text', text: 'V2_UPSTREAM_DISPATCH_REQUIRED' }] }));
+  }
+  for (const template of contract.resourceTemplates) {
+    server.registerResource(template.name, new ResourceTemplate(template.uriTemplate, { list: undefined }),
+      { description: template.description }, async () => { throw new Error('V2_UPSTREAM_DISPATCH_REQUIRED'); });
+  }
+}
+
+export function isV2McpRequest(body: unknown): boolean {
+  if (!body || typeof body !== 'object' || Array.isArray(body)) return false;
+  const value = body as { method?: string; params?: { name?: string; uri?: string } };
+  return value.method === 'tools/call' && V2_MCP_TOOL_NAMES.includes(value.params?.name as any)
+    || value.method === 'resources/read' && typeof value.params?.uri === 'string' && value.params.uri.startsWith('uid-v2://');
+}
+
+export function legacyCompilerMigration() {
+  return { isError: true, content: [{ type: 'text' as const, text: JSON.stringify({ error: {
+    code: 'ONEPAGE_V2_REQUIRED', message: 'Onepage now runs through onepage_start at this same endpoint. This legacy read-only call did not create or modify a job.',
+    recovery: { tool: 'onepage_start', resumeTool: 'onepage_get_state', preserveExistingJob: true,
+      instruction: 'Use the existing user brief and actual host capabilities; a product-line name or same-brand source URL is enough. Preserve the original task scope. Load the complete pinned stage context and continue within the same authorized task. Never infer approval or image inspection.' },
+  } }) }] };
+}
+
+export function createV2ForwardHandler(forward: typeof forwardV2Request = forwardV2Request) {
+  return { fetch: async (request: Request) => {
+    try {
+      const response = await forward(request);
+      const headers = new Headers(response.headers);
+      headers.set('X-UID-Onepage-Backend','v2');
+      headers.set('Cache-Control','private, no-store, no-transform');
+      headers.set('Vary',[headers.get('Vary'),'Authorization'].filter(Boolean).join(', '));
+      return new Response(response.body,{status:response.status,statusText:response.statusText,headers});
+    }
+    catch (error) {
+      const known = error instanceof V2UpstreamTransportError;
+      return Response.json({ error: { code: known ? error.code : 'V2_UPSTREAM_UNAVAILABLE',
+        message: 'Onepage V2 did not return a complete response. Do not bypass canonical rules or fall back to V1 execution.',
+        recovery: known ? error.recovery : 'Reload existing job state before deciding whether to retry a mutation. No automatic replay occurred.' } },
+      { status: known ? error.status : 502, headers: { 'Cache-Control': 'private, no-store', 'X-Content-Type-Options': 'nosniff' } });
+    }
+  } };
+}
+
+export const V2_MCP_CONTRACT = contract;

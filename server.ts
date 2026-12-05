@@ -37,6 +37,7 @@ import { registerPrivateReferenceRoutes } from "./uid-private-reference-proxy.ts
 import { readBoundedReferenceBytes } from "./supabase/functions/_shared/private-reference-access.ts";
 import { registerMuseRoutes } from "./uid-muse.ts";
 import { getWebsiteBrandUiSkill, WEBSITE_BRAND_UI_SECTIONS, WEBSITE_BRAND_UI_TOOL_DESCRIPTION } from "./uid-website-brand-ui.ts";
+import { createPrimaryAwareServer, primaryUsesV2, createV2ForwardHandler, isV2McpRequest, legacyCompilerMigration, MCP_PRIMARY_ORIGIN, MCP_BACKUP_PATH, V2_MCP_CONTRACT } from './mcp-v2-facade.ts';
 
 const DEFAULT_UPSTREAM_URL = "https://wuonwttmkadwsmefjukv.supabase.co/functions/v1/creative-dna-public";
 
@@ -765,8 +766,8 @@ export const TOOL_DEFINITIONS = [
  * Pending feedback never mutates canonical Creative DNA; admin review/merge remains separate.
  * Single source of truth is the canonical Creative DNA datastore.
  */
-export function createMcpServer(requestAuthorization?: string | null): McpServer {
-  const server = new McpServer(
+export function createMcpServer(requestAuthorization?: string | null, options: { onepageV2?: boolean } = {}): McpServer {
+  const server = createPrimaryAwareServer(!!options.onepageV2,
     {
       name: "Creative DNA",
       version: "1.0.0",
@@ -1235,9 +1236,9 @@ export function createMcpServer(requestAuthorization?: string | null): McpServer
 
   // Preferred Onepage compiler: compact execution contract, no canonical mutation
   server.registerTool("compile_onepage_job",uidProgressTool("compile_onepage_job", {
-    title:"Compile Onepage Job",description:COMPILE_ONEPAGE_DESC,
+    title:"Compile Onepage Job",description:options.onepageV2 ? 'Legacy compatibility guidance only. Onepage execution now uses onepage_start at this same endpoint. This tool returns ONEPAGE_V2_REQUIRED without creating or modifying a job.' : COMPILE_ONEPAGE_DESC,
     inputSchema:{brand:z.string().trim().min(1).max(100),source_url:z.string().trim().max(2000).optional(),source_type:z.enum(["auto","product","collection"]).optional(),theme:z.string().trim().max(120).optional(),product_line:z.string().trim().max(160).optional(),research:z.unknown().optional().describe(RESEARCH_INPUT_SCHEMA.description)},annotations:READ_ONLY_TOOL_ANNOTATIONS
-  }),async({brand,source_url,source_type,theme,research,product_line})=>{try{const u=await compileOnepageJob(brand,source_url,source_type,theme,research,product_line,requestAuthorization);return withUidProgress({content:[{type:"text",text:JSON.stringify(u.data)}],isError:!u.ok}, "research")}catch(err:any){return withUidProgress({content:[{type:"text",text:JSON.stringify({error:sanitizePublicError(err,"Unable to compile Onepage job")})}],isError:true}, "research")}});
+  }),async({brand,source_url,source_type,theme,research,product_line})=>{if(options.onepageV2)return legacyCompilerMigration();try{const u=await compileOnepageJob(brand,source_url,source_type,theme,research,product_line,requestAuthorization);return withUidProgress({content:[{type:"text",text:JSON.stringify(u.data)}],isError:!u.ok}, "research")}catch(err:any){return withUidProgress({content:[{type:"text",text:JSON.stringify({error:sanitizePublicError(err,"Unable to compile Onepage job")})}],isError:true}, "research")}});
 
   // Global image-quality lane, independent of brand DNA and usable by all UID visual tasks.
   server.registerTool("get_human_realism_references",uidProgressTool("get_human_realism_references",{
@@ -1346,8 +1347,19 @@ export function createMcpServer(requestAuthorization?: string | null): McpServer
 /**
  * Builds the Express application with all API endpoints and the standards-compliant MCP server.
  */
-export function createApp(): express.Application {
+export function createApp(options: { onepageV2?: boolean; v2Forward?: (request: globalThis.Request) => Promise<globalThis.Response>; mcpOrigin?: string } = {}): express.Application {
   const app = express();
+  const onepageV2 = options.onepageV2 ?? primaryUsesV2();
+  const mcpOrigin = options.mcpOrigin ?? MCP_PRIMARY_ORIGIN;
+  // Validate the gateway origin before translating it to the fixed V2 origin.
+  // Forwarded headers never establish origin or identity.
+  if(onepageV2)app.use('/api/mcp', (req,res,next)=>{
+    if(req.path !== '/' && req.path !== '')return next();
+    res.set({'Cache-Control':'private, no-store','X-Content-Type-Options':'nosniff'});
+    if(req.get('host')?.toLowerCase() !== new URL(mcpOrigin).host.toLowerCase())return res.status(403).json({error:'HOST_NOT_ALLOWED'});
+    if(req.headers.origin !== undefined && req.headers.origin !== mcpOrigin)return res.status(403).json({error:'ORIGIN_NOT_ALLOWED'});
+    next();
+  });
 
   // Conservative body limit - MCP tools only send small text parameters
   app.use(express.json({ limit: "14mb" }));
@@ -1380,11 +1392,24 @@ export function createApp(): express.Application {
       "Access-Control-Allow-Headers",
       "Content-Type, Authorization, Accept, Mcp-Session-Id, Mcp-Protocol-Version, Last-Event-ID"
     );
-    res.setHeader("Access-Control-Expose-Headers", "Mcp-Session-Id, Mcp-Protocol-Version");
+    res.setHeader("Access-Control-Expose-Headers", "Mcp-Session-Id, Mcp-Protocol-Version, Retry-After, X-UID-Request-Accepted, X-UID-Onepage-Backend");
     if (req.method === "OPTIONS") {
       return res.sendStatus(204);
     }
     next();
+  });
+
+  // V2 owns authenticated admission and its separate rules/work/artifact budgets.
+  // Dispatch before V1's shared-IP limiter so repeated rule loads cannot recreate
+  // the 429 fault. The fixed transport keeps upstream status and recovery headers.
+  const v2NodeHandler = toNodeHandler(createV2ForwardHandler(options.v2Forward));
+  if(onepageV2)app.all('/api/mcp', (req,res,next)=>{
+    if(Array.isArray(req.body))return res.status(400).json({error:'MCP_BATCH_NOT_SUPPORTED'});
+    if(!isV2McpRequest(req.body))return next();
+    void v2NodeHandler(req,res,req.body).catch(()=>{
+      if(!res.headersSent)res.status(502).json({error:'V2_TRANSPORT_FAILED'});
+      else res.destroy();
+    });
   });
 
   // Conservative rate limiting on /api/* routes
@@ -1393,7 +1418,8 @@ export function createApp(): express.Application {
       return next();
     }
 
-    const ip = getClientIp(req);
+    const protocolOnly = onepageV2 && req.path === '/mcp' && req.body?.method !== 'tools/call';
+    const ip = (protocolOnly ? 'mcp-discovery:' : '') + getClientIp(req);
     const limit = checkRateLimit(ip);
 
     res.setHeader("RateLimit-Limit", String(MAX_REQUESTS_PER_WINDOW));
@@ -2284,6 +2310,15 @@ export function createApp(): express.Application {
     headers.set("Vary", [headers.get("Vary"), "Authorization"].filter(Boolean).join(", "));
     return new globalThis.Response(response.body, { status:response.status, statusText:response.statusText, headers });
   } });
+  const primaryMcpHandler = onepageV2 ? createMcpHandler(ctx => createMcpServer(ctx.requestInfo?.headers.get('authorization'), {onepageV2:true}), {legacy:'stateless'}) : mcpHandler;
+  const primaryMcpNodeHandler = toNodeHandler({fetch: async(request, options)=>{
+    const response=await primaryMcpHandler.fetch(request,options);
+    const headers=new Headers(response.headers);
+    headers.set('Cache-Control','private, no-store, no-transform');
+    headers.set('Vary',[headers.get('Vary'),'Authorization'].filter(Boolean).join(', '));
+    headers.set('X-UID-Onepage-Backend',onepageV2?'v2':'v1');
+    return new globalThis.Response(response.body,{status:response.status,statusText:response.statusText,headers});
+  }});
 
   // IMPORTANT: /api/mcp is protocol-only. Do not return a custom JSON discovery
   // document here: ChatGPT probes the MCP URL with GET/SSE during app creation and must
@@ -2292,7 +2327,11 @@ export function createApp(): express.Application {
   // Pass req.body explicitly so the MCP Node adapter does not try to re-read an exhausted stream.
   // This is required by @modelcontextprotocol/node when mounted behind express.json().
   app.all("/api/mcp", (req: Request, res: Response) => {
-    void mcpNodeHandler(req, res, req.body);
+    void primaryMcpNodeHandler(req, res, req.body);
+  });
+  app.all(MCP_BACKUP_PATH, (req: Request, res: Response) => {
+    res.setHeader('X-UID-Onepage-Backend','v1-backup');
+    void mcpNodeHandler(req,res,req.body);
   });
   // OAuth-protected resource metadata for an *isolated* authenticated member MCP.
   // The existing public endpoint stays usable while members migrate to OAuth.
@@ -2345,7 +2384,10 @@ export function createApp(): express.Application {
       protocolVersion: "2026-07-28",
       legacyProtocolSupport: "stateless",
       capabilities: { tools: { listChanged: false } },
-      tools: TOOL_DEFINITIONS.map(({ name, title, description, annotations }) => ({ name, title, description, annotations })),
+      onepageBackend:onepageV2?'v2':'v1',
+      backupUrl:CANONICAL_PRODUCTION_ORIGIN+MCP_BACKUP_PATH,
+      ...(onepageV2?{onepageStorage:{mode:'public-test',shared:true,ttlDays:7},onepageTools:V2_MCP_CONTRACT.tools}:{}),
+      tools: TOOL_DEFINITIONS.map(({ name, title, description, annotations }) => ({ name, title, description:name==='compile_onepage_job'&&onepageV2?'Compatibility guidance only; use onepage_start.':description, annotations })),
     });
   });
 
