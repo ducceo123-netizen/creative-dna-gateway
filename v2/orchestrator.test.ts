@@ -147,3 +147,29 @@ test('explicit content-review override waits for trusted approval and freezes ex
  const f=await setup(':memory:',canonical,{...startInput,contentReviewRequired:true});await submitResearch(f);(await researchQc(f));(await f.orchestrator.submitPlan(owner,f.id,f.rev(),planFor(f.read())));(await qc(f,'content',[f.read().planHash!,f.read().researchHash!],['content_to_visual_proof','semantic_deduplication','gtk_faq_evidence','locked_copy']));for(let i=0;i<4;i++)(await advanceGroup(f));const blocked=(await f.orchestrator.state(owner,f.id));assert.equal(blocked.stage,'SELECT_INCREMENTAL_CUSTOMER_VALUE');assert.ok(blocked.blockers.includes('EXPLICIT_CONTENT_APPROVAL_REQUIRED'));
  (await f.orchestrator.approve(owner,f.id,f.rev(),{kind:'content',expectedHash:f.read().planHash!},'actual-test-reviewer'));assert.equal(f.read().approvals[0].reviewer,'actual-test-reviewer');assert.deepEqual(f.read().input.lockedCopy,f.read().plan!.copy);const plan=structuredClone(f.read().plan!);plan.copy.title_01+=' changed';await assert.rejects(async()=>(await f.orchestrator.submitPlan(owner,f.id,f.rev(),plan)),/USER_LOCKED_COPY_CHANGED/);(await f.orchestrator.revise(owner,f.id,f.rev(),{scope:'content',reason:'Synthetic reviewer-authorized copy change.',unlockApprovedCopy:true}));assert.equal(f.read().input.lockedCopy,undefined);(await f.orchestrator.submitPlan(owner,f.id,f.rev(),plan));assert.equal(f.read().plan!.copy.title_01,plan.copy.title_01);assert.deepEqual(f.read().assets,{});assert.equal(f.read().render,undefined);f.store.close();
 });
+
+test('brand-aware jobs review generated materials without changing copy criteria, layout stages or approvals',async()=>{
+ const compile=async(input:CompileInput)=>({...await canonical(input),onepage_brand_context:{schema_version:'uid-onepage-brand-context/1',brand:'pawfecthouse',canonical_dna_path:'/onepage_brand_dna'}});
+ const f=await setup(':memory:',compile);
+ try{
+  await submitResearch(f);await researchQc(f);await f.orchestrator.submitPlan(owner,f.id,f.rev(),planFor(f.read()));
+  const content=await f.orchestrator.getRuleOrEvidence(owner,f.id,'qc-requirements:content');
+  assert.deepEqual(content.criteria,['content_to_visual_proof','semantic_deduplication','gtk_faq_evidence','locked_copy']);
+  await qc(f,'content',content.inputHashes,content.criteria);
+  for(let i=0;i<5;i++)await advanceGroup(f);
+  assert.equal((await f.orchestrator.state(owner,f.id)).stage,'GENERATE_SLOT_BY_SLOT');
+  const bytes=await sharp({create:{width:2560,height:960,channels:3,background:'#117799'}}).webp().toBuffer();
+  const asset=f.store.putArtifact(owner,f.id,bytes,'image/webp');
+  await f.orchestrator.getStageContext(owner,f.id);
+  await f.orchestrator.submitAsset(owner,f.id,f.rev(),{slot:'banner_desktop',sha256:asset.sha256});
+  const requirements=await f.orchestrator.getRuleOrEvidence(owner,f.id,'qc-requirements:asset:banner_desktop');
+  assert.ok(requirements.criteria.includes('brand_asset_expression'));
+  assert.ok((await f.orchestrator.getRuleOrEvidence(owner,f.id,'qc-requirements:overall')).criteria.includes('brand_materials_in_context'));
+  const base={scope:'asset:banner_desktop',inputHashes:requirements.inputHashes,method:'host_visual',observations:'Synthetic material review only.',reviewedAt:now()};
+  const findings=requirements.criteria.map((criterion:string)=>({criterion,outcome:'PASS',observation:'Synthetic test only.'}));
+  await assert.rejects(f.orchestrator.submitQc(owner,f.id,f.rev(),{...base,findings:findings.filter((x:any)=>x.criterion!=='brand_asset_expression')}),/Required criteria/);
+  await assert.rejects(f.orchestrator.submitQc(owner,f.id,f.rev(),{...base,findings:findings.map((x:any)=>x.criterion==='brand_asset_expression'?{...x,outcome:'NOT_APPLICABLE'}:x)}),/cannot be waived/);
+  await f.orchestrator.submitQc(owner,f.id,f.rev(),{...base,findings});
+  assert.equal(f.read().approvals.length,0);assert.deepEqual(f.read().snapshot.packet.execution,OBSERVED_EXECUTION);
+ }finally{f.store.close();}
+});

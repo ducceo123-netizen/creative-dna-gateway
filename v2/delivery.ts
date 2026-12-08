@@ -143,7 +143,12 @@ export async function renderOnepage(input: DeliveryInput): Promise<RenderedOnepa
     for (const viewport of [{ name: 'desktop', width: 1440 }, { name: 'mobile', width: 390 }, { name: 'breakpoint798', width: 798 }, { name: 'breakpoint799', width: 799 }]) {
       await page.setViewportSize({ width: viewport.width, height: 900 });
       await page.goto('https://uid-v2-render.invalid/index.html', { waitUntil: 'load', timeout: 20_000 });
-      await page.evaluate(async () => { await document.fonts.ready; });
+      await page.evaluate(async () => {
+        await document.fonts.ready;
+        // Natural dimensions can become available before an async image is
+        // decoded for painting. Wait for actual pixels before full-page capture.
+        await Promise.all([...document.images].map(image => image.decode()));
+      });
       const check = await page.evaluate(() => ({
         width: innerWidth, height: innerHeight, documentWidth: document.documentElement.scrollWidth, documentHeight: document.documentElement.scrollHeight,
         brokenImages: [...document.images].filter(img => !img.complete || !img.naturalWidth).map(img => img.dataset.assetSlot || 'fixed_ui'),

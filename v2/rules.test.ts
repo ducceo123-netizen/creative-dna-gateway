@@ -146,3 +146,20 @@ test('public compiler never forwards private research, binary media or credentia
   ])await assert.rejects(()=>compileCanonical({brand:'pawfecthouse',research},fetcher));
   assert.equal(called,false);
 });
+
+test('full brand DNA is pinned, loaded for copy/materials and available verbatim on demand without every-stage repetition',()=>{
+ const p=fixture('soulprise');
+ p.onepage_brand_context={schema_version:'uid-onepage-brand-context/1',brand:'soulprise',canonical_dna_path:'/onepage_brand_dna'};
+ p.onepage_brand_dna={content_md:'Complete synthetic brand voice, photographic light and typography.',metadata:{retained:true}};
+ const snapshot=createSnapshot(p,provenance);
+ for(const stage of ['init','research','references','content','allocation','materials','qc','mapping','review','packaging']){
+  const context=stageContext(snapshot,stage,{templateMode:'gtk'});
+  assert.deepEqual(context.data.onepage_brand_context,p.onepage_brand_context);
+  if(['content','materials'].includes(stage))assert.deepEqual(context.data.onepage_brand_dna,p.onepage_brand_dna);
+  else {assert.equal(context.data.onepage_brand_dna,undefined);assert.ok(context.deferredPaths.includes('/onepage_brand_dna'));}
+  assert.equal(context.coverage.ruleCoverage,1);
+  assert.deepEqual(context.coverage.requiredRuleIds,snapshot.registry.map(r=>r.id).sort());
+ }
+ assert.deepEqual(readContextPath(snapshot,'/onepage_brand_dna'),p.onepage_brand_dna);
+ assert.deepEqual(fullContext(snapshot),p);
+});

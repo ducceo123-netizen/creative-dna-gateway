@@ -5,6 +5,7 @@ import {scanOnepageEoStore,resolveOnepagePdpProductType,EO_STORE_SCAN_DESCRIPTIO
 import {auditOnepageEoPixels,EO_PIXEL_AUDIT_DESCRIPTION} from "./uid-eo-pixel-audit.ts";
 import {listEoLibrary,submitEoCandidate,approveEoReference,EO_LIBRARY_DESCRIPTION,EO_REFERENCE_SUBMIT_DESCRIPTION,EO_REFERENCE_APPROVE_DESCRIPTION} from "./uid-eo-reference-library.ts";
 import { getOnepagePortableQualityPack, ONEPAGE_QUALITY_PACK_DESC } from "./supabase/functions/_shared/onepage-portable-quality.ts";
+import { enrichOnepageBrandContext, OnepageBrandContextError } from './onepage-brand-context.ts';
 import {buildOnepageEoReferencePack,evaluateOnepageEoOutcome,EO_REFERENCE_INTELLIGENCE_DESCRIPTION,EO_OUTCOME_COMPARISON_DESCRIPTION,EO_REF_CATEGORIES} from "./supabase/functions/_shared/onepage-eo-reference-intelligence.ts";
 import {evaluateOnepageEoStoreReferences,ONEPAGE_EO_STORE_REF_DESCRIPTION,ONEPAGE_EO_STORE_REF_SCHEMA} from "./supabase/functions/_shared/onepage-eo-store-reference.ts";
 import {evaluateOnepageProductTypeScope,PRODUCT_TYPE_SCOPE_DESCRIPTION,PRODUCT_TYPE_SCOPE_INPUT_SCHEMA} from "./supabase/functions/_shared/onepage-product-type-scope.ts";
@@ -254,8 +255,19 @@ export async function submitTrainingFeedback(brand:string, branch:string, feedba
 export async function compileOnepageJob(brand:string, source_url?:string, source_type?:string, theme?:string, research?:unknown, product_line?:string, memberAuthorization?:string|null) {
  const validated=validateResolveInput(brand,"onepage-system");
  const response=await gatewayJson(COMPILE_ONEPAGE_URL,{method:"POST",cache:"no-store",headers:{"Content-Type":"application/json","User-Agent":"Creative-DNA-Gateway/1.0"},body:JSON.stringify({brand:validated.brand,source_url,source_type,theme,research})}, { operation:"compile", timeoutMs:GATEWAY_TIMEOUTS.compile, readOnly:true });
- const data = response.data;
+ let data = response.data;
  if(!response.ok)return {status:response.status,ok:response.ok,data};
+ try {
+   data=await enrichOnepageBrandContext(data,validated.brand,async(brand,branch)=>{
+     const resolved=await fetchUpstream({action:'resolve',brand,branch});
+     if(!resolved.ok)throw new Error('BRAND_DNA_READ_UNAVAILABLE');
+     return resolved.data;
+   });
+ } catch(error) {
+   // A missing/mismatched brand may never silently fall back to another brand.
+   const code=error instanceof OnepageBrandContextError?error.code:'BRAND_DNA_UNAVAILABLE';
+   return {status:502,ok:false,data:{error:'The pinned brand DNA could not be verified. Retry this read before generating Onepage.',code,recovery:{retryable:error instanceof OnepageBrandContextError?error.retryable:true,outcome:'not_completed',action:'retry_read'}}};
+ }
  const output:any={...attachResearch(attachOnepageUiTemplate(data,validated.brand,"onepage-system"),{source_url,source_type,theme,research,require_pdp_coverage:true}),
    ...(product_line&&!source_url?{named_product_scope:{requested_product_type:product_line,match_policy:"SHOPIFY_PRODUCT_TYPE_EXACT",requires_store_catalog_scan:true,evaluator:"evaluate_onepage_product_type_scope",no_title_or_handle_contains_fallback:true}}:{})};
  // Backward-compatible automatic reference discovery. Old ChatGPT tool schemas

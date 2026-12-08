@@ -62,10 +62,15 @@ const LEGACY_TEMPLATE_ORIGIN = 'https://creative-dna-gateway.vercel.app';
 export const ONEPAGE_BINDINGS_SCHEMA = { type: 'object', additionalProperties: false, required: ['text', 'assets'], properties: { text: { type: 'object', additionalProperties: { type: 'string' } }, assets: { type: 'object', additionalProperties: { type: 'string' } }, faq_count: { type: 'integer', minimum: 1, maximum: 100 } } };
 export const ONEPAGE_TEMPLATE_DESC = ONEPAGE_QUALITY_PACK_DESC + ' Read the versioned, shared Onepage UI mapping template. Returns stable download URLs, SHA-256 hashes, required asset/text slots and exact-layout instructions. Download template.html and styles.css into the same folder, bind approved assets/copy using a DOM parser, then render. No ChatGPT Library access is needed. Use format=source only when inline HTML/CSS is necessary; source is large. Never redraw the mapping or reload the live PDP to reconstruct the layout. For final mapping call this same tool with bindings: exact text-slot copy and asset-slot references, plus faq_count for FAQ only. It returns deterministically bound HTML and unchanged CSS; unknown/missing slots are rejected and caller HTML/CSS is never accepted. No files are fetched, stored or published; approval and visual QC are still required.' + ' ' + ONEPAGE_PRODUCTION_QC_GUIDANCE;
 
-export function getOnepageUiTemplate(version = ONEPAGE_TEMPLATE_VERSION, format: 'manifest' | 'source' = 'manifest') {
+/** The executable UI is shared and immutable. Internal packet attachment may
+ * scope generated-material guidance to its brand without changing UI bytes. */
+export function getOnepageUiTemplate(version = ONEPAGE_TEMPLATE_VERSION, format: 'manifest' | 'source' = 'manifest', context?: { brand: string; quality?: any }) {
   const template = Object.hasOwn(templates, version) ? templates[version] : undefined;
   if (!template) throw new Error('Unknown Onepage UI template version');
   if (format !== 'manifest' && format !== 'source') throw new Error('Invalid template format');
+  const brand = context?.brand?.trim().toLowerCase() ?? 'pawfecthouse';
+  if (!['pawfecthouse', 'giftsoul', 'soulprise'].includes(brand)) throw Error('UNSUPPORTED_ONEPAGE_BRAND');
+  const brandMaterials = brand !== 'pawfecthouse';
   const base = `${[qualityAlignedTemplate.version, legacyFaqTemplate.version, faqTemplate.version].includes(version) ? TEMPLATE_PRODUCTION_ORIGIN : LEGACY_TEMPLATE_ORIGIN}/api/onepage-ui-template/${version}`;
   const manifest = {
     id: template.id, version, scope: template.scope,
@@ -87,8 +92,8 @@ export function getOnepageUiTemplate(version = ONEPAGE_TEMPLATE_VERSION, format:
     asset_slots: template.asset_slots, text_slots: template.text_slots,
     ui_content_contract: ONEPAGE_UI_CONTENT_CONTRACT,
     production_qc_contract: ONEPAGE_PRODUCTION_QC,
-    portable_quality_playbook: getOnepagePortableQualityPack('PawfectHouse'),
-    portable_quality_playbook_brand_scope: 'The default UI template example uses PawfectHouse; use the resolved brand-specific contract for other brands.',
+    portable_quality_playbook: brandMaterials ? getOnepagePortableQualityPack(brand, context?.quality) : getOnepagePortableQualityPack('PawfectHouse'),
+    portable_quality_playbook_brand_scope: brandMaterials ? 'Generated image materials and image-integrated typography follow ' + brand + ' canonical Creative DNA and same-brand evidence. UI HTML/CSS, typography, colors, geometry and versions remain the unchanged shared Onepage template.' : 'The default UI template example uses PawfectHouse; use the resolved brand-specific contract for other brands.',
     technical_quality_gate: { command: 'node --import tsx scripts/preflight-creative-package.ts manifest.json', schema: 'uid.creative-package-input.v1', purpose: 'Decode and hash actual local asset bytes before deterministic binding. Use onepage.bindings with assets matching the decoded manifest exactly.', browser_qa: 'scripts/quality/fixed_ui.py compares the approved source and candidate at equal viewport/state; inspect actual desktop/mobile images separately.', limitations: 'Host execution required; this API does not fetch/decode assets, certify provider interaction or perform visual QC.' },
     deterministic_binding: { tool: 'get_onepage_ui_template', input: { version, bindings: { text: 'Exact complete data-text-slot map; no section heading aliases', assets: 'Exact complete data-asset-slot map; HTTPS or relative file references', ...([faqTemplate.version, legacyFaqTemplate.version].includes(version) ? { faq_count: 'Number of approved FAQ answers, 1–100' } : {}) } }, required_before: 'RENDER_UI_MAPPING', output: 'Use returned bound html and unchanged css, not a manually reconstructed page', limitations: 'Cannot prevent an external host from ignoring or later editing the bound output. Does not certify product truth or visual QC.' },
     verification: template.verification,
@@ -250,9 +255,9 @@ export function attachOnepageUiTemplate(data: any, brand: string, branch: string
       faq_template_status: 'AVAILABLE_IN_GATEWAY', faq_mapping_gate: 'SELECT_FAQ_TEMPLATE_AND_EXPAND_ALL_ANSWERS',
       faq_template_version: faqTemplate.version,
     } } : {}),
-    ui_mapping_templates: { gtk: getOnepageUiTemplate(), faq: getOnepageUiTemplate(faqTemplate.version) },
+    ui_mapping_templates: { gtk: getOnepageUiTemplate(undefined, 'manifest', {brand:brandSlug,quality}), faq: getOnepageUiTemplate(faqTemplate.version, 'manifest', {brand:brandSlug,quality}) },
     onepage_preview_contract: getOnepageReviewContract(),
-    quality_execution_guard, template_policy_compatibility, ui_mapping_template: getOnepageUiTemplate(),
+    quality_execution_guard, template_policy_compatibility, ui_mapping_template: getOnepageUiTemplate(undefined, 'manifest', {brand:brandSlug,quality}),
     portable_quality_playbook: getOnepagePortableQualityPack(brandSlug, quality),
     instruction: `${data.instruction || ''}\nACCOUNT-INDEPENDENT QUALITY PACK: Read portable_quality_playbook for all content, imagery, banner, typography, icons and visual review. This is a server-owned execution standard, not optional inspiration and not personal chat memory. Apply selected reference evidence and image-specific QC; when no actual selected verified reference pixels are available, proceed with source research/content but NEVER claim EO visual parity or full image review. Canonical active creative rules, product truth and owner-approved copy remain higher priority.\n\nBefore rendering, call get_onepage_ui_template with bindings for the selected version, then use its returned bound HTML/CSS without adding nodes. This deterministic path rejects copy outside declared UI slots; never reconstruct a layout to fit an approved draft. Select exactly one ui_mapping_templates variant from the approved GTK/FAQ content decision; ui_mapping_template is the backward-compatible GTK default, not an FAQ fallback. For FAQ use the faq version, bind only approved questions and answers, keep every answer expanded, and omit GTK assets. UI mapping MUST use the selected template's backend-owned HTML/CSS download URLs; these supersede Library file IDs and split template feedback. Bind assets/copy and render without rebuilding the layout from a live page. Deliver the actual bound output in chat with grouped Feedback Onepage guidance using onepage_preview_contract, alongside the required PNG and production assets at their approved stages. Do not require or deliver a hosted web preview; preserve canonical layout and do not substitute the demo.`.trim() };
 }

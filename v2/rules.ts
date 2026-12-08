@@ -265,15 +265,15 @@ const globalFields = [
   'creative_quality_contract','owner_supplemental_contract','agent_rule_reviewed_supplemental_contract',
   'agent_reviewed_supplemental_contract','portable_quality_playbook','quality_execution_guard','readiness',
   'brand_expression','context_policy','rule_index_note','named_product_scope','template_policy_compatibility',
-  'content_to_materials_contract','post_story_section',
+  'content_to_materials_contract','post_story_section','onepage_brand_context',
 ];
 const stageFields: Record<ContextStage,string[]> = {
   init:['acquisition_contract'],
   research:['acquisition_contract','research_contract','research_validation','pinterest_contract','pinterest_validation','reddit_contract','reddit_validation','insight_value_contract','insight_value_assessment','single_pdp_contract'],
   references:['clipo_reference_discovery','clipo_reference_contract','human_realism_reference_discovery','human_realism_qc','human_realism_execution_contract','eo_reference_intelligence'],
-  content:['content_contract','content_plan_contract','content_plan_assessment','product_line_title_contract','insight_value_contract','insight_value_assessment','research_validation','pinterest_validation','reddit_validation'],
+  content:['onepage_brand_dna','content_contract','content_plan_contract','content_plan_assessment','product_line_title_contract','insight_value_contract','insight_value_assessment','research_validation','pinterest_validation','reddit_validation'],
   allocation:['assets','acquisition_contract','content_plan_contract','content_plan_assessment','single_pdp_contract','template_asset_bindings','template_binding_note','visual_proof_contract'],
-  materials:['assets','main_banner_contract','casting_contract','desktop_support_typography_contract','typography_contract','visual_proof_contract','angle_policy','single_pdp_contract','human_realism_reference_discovery','human_realism_qc','human_realism_execution_contract','clipo_reference_discovery','clipo_reference_contract','eo_reference_intelligence'],
+  materials:['onepage_brand_dna','assets','main_banner_contract','casting_contract','desktop_support_typography_contract','typography_contract','visual_proof_contract','angle_policy','single_pdp_contract','human_realism_reference_discovery','human_realism_qc','human_realism_execution_contract','clipo_reference_discovery','clipo_reference_contract','eo_reference_intelligence'],
   qc:['assets','main_banner_contract','casting_contract','visual_proof_contract','human_realism_qc','human_realism_execution_contract','eo_reference_intelligence','onepage_preview_contract'],
   mapping:['ui_mapping_templates','template_asset_bindings','template_binding_note','onepage_preview_contract','assets'],
   review:['ui_mapping_templates','onepage_preview_contract','assets','packaging_contract','delivery_contract'],

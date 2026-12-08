@@ -109,12 +109,21 @@ export function getOnepagePortableQualityPack(brand:string,quality?:any){
     rules:{
       ...ONEPAGE_PORTABLE_QUALITY_RULES,
       ...(isPfh?{}:{
-        banner:{...ONEPAGE_PORTABLE_QUALITY_RULES.banner,type:"Use the active target brand typography and visual voice from its own canonical Creative DNA; PawfectHouse typography personality is NOT inherited."},
-        icons:{policy:"Use this brand's current canonical icon design; PawfectHouse badge tokens above are NOT inherited.",first_pass_qa:ONEPAGE_PORTABLE_QUALITY_RULES.icons.first_pass_qa},
+        brand_expression:{
+          brand:b,
+          instruction:"Apply this brand's complete pinned Creative DNA to generated materials: relationship/story choice, light, color balance, environment, casting, tactile treatment, typography integrated into banner images and icon artwork. Read /onepage_brand_dna in compiled V2 context; canonical rules and product truth take precedence. Preserve the fixed Onepage template exactly, including its UI fonts, colors, spacing, geometry, slots and layout. Brand adaptation happens inside generated assets, not by restyling the mapping UI.",
+          required_qc:["brand_asset_expression","brand_materials_in_context"],
+          evidence:"Inspect actual same-brand sources and generated pixels. Missing approved reference pixels means EO visual parity remains UNVERIFIED; continue supported production and existing quality checks without inventing references or adding an approval pause.",
+        },
+        banner:{...ONEPAGE_PORTABLE_QUALITY_RULES.banner,
+          preferred_workflow:ONEPAGE_PORTABLE_QUALITY_RULES.banner.preferred_workflow.map(step=>step==="inspect_true_pfh_reference_if_approved_and_available"?"inspect_true_same_brand_reference_if_approved_and_available":step),
+          type:"Use the active target brand typography and visual voice from its own canonical Creative DNA. Generate integrated final desktop/mobile banner typography, preserving the shared optical, legibility and local-blur requirements; PawfectHouse typography personality is NOT inherited."},
+        icons:{policy:"Use this brand's current canonical icon design; PawfectHouse badge tokens above are NOT inherited.",store_reference:ONEPAGE_PORTABLE_QUALITY_RULES.icons.store_reference,
+          first_pass_qa:ONEPAGE_PORTABLE_QUALITY_RULES.icons.first_pass_qa.map(check=>check==="correct_white_interior_details"?"interior_details_follow_active_brand_evidence":check)},
       }),
     },
     role_names:ONEPAGE_SCOPED_ROLES,
-    confirmed_references:"No fixed publicly available approved PFH reference image set is bundled by this playbook. User-provided example images and their stylistic patterns can guide an active task, but are not automatically approved canonical training. Only independently inspected selected canonical reference assets can certify visual fidelity.",
+    confirmed_references:isPfh?"No fixed publicly available approved PFH reference image set is bundled by this playbook. User-provided example images and their stylistic patterns can guide an active task, but are not automatically approved canonical training. Only independently inspected selected canonical reference assets can certify visual fidelity.":"No approved reference image set for this brand is bundled by this playbook. User-provided examples can guide the active task without becoming canonical training. Only independently inspected selected same-brand canonical reference assets can certify visual fidelity.",
     limitation:"This Gateway does not itself generate images, evaluate visual pixel fidelity or guarantee equivalent artistic quality on different models/accounts.",
   };
 }

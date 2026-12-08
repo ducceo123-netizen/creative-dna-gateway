@@ -414,10 +414,13 @@ export class OnepageOrchestrator {
     return [];
   }
   private qcCriteria(j:OnepageJob,scope:string){
+    // New brand-aware jobs require explicit review inside existing QC stages.
+    // Historical pinned jobs keep their exact criteria and approval continuity.
+    const brandAware=j.snapshot.packet.onepage_brand_context?.schema_version==='uid-onepage-brand-context/1';
     if(scope==='research')return ['source_authenticity','semantic_truth','media_coverage','variant_artwork_mapping',...(!j.input.sourceUrl&&j.input.productLine?['exact_shopify_product_type','catalog_pagination_completeness']:[])];
     if(scope==='content')return ['content_to_visual_proof','semantic_deduplication','gtk_faq_evidence','locked_copy'];
-    if(scope==='overall')return Object.keys(j.snapshot.packet.hard_gates);
-    if(scope.startsWith('asset:'))return ['product_physical_truth','content_to_visual_proof','exact_dimensions','standalone_assets',...(scope.includes('banner_')?['responsive_banner_pair']:[])];
+    if(scope==='overall')return [...Object.keys(j.snapshot.packet.hard_gates),...(brandAware?['brand_materials_in_context']:[])];
+    if(scope.startsWith('asset:'))return ['product_physical_truth','content_to_visual_proof','exact_dimensions','standalone_assets',...(scope.includes('banner_')?['responsive_banner_pair']:[]),...(brandAware?['brand_asset_expression']:[])];
     return [];
   }
   async submitQc(owner:string,id:string,revision:number,input:unknown,actor=owner){
@@ -426,7 +429,7 @@ export class OnepageOrchestrator {
     const expected=this.expectedQcHashes(j,receipt.scope),criteria=this.qcCriteria(j,receipt.scope);
     if(!expected.length||!equal(allHashes(receipt.inputHashes),expected))throw new V2Error('QC_INPUT_MISMATCH','QC must bind the exact current evidence/plan/asset/render hashes.',409);
     if(!criteria.length||new Set(receipt.findings.map(f=>f.criterion)).size!==receipt.findings.length||criteria.some(c=>!receipt.findings.some(f=>f.criterion===c)))throw new V2Error('QC_COVERAGE_INCOMPLETE',`Required criteria: ${criteria.join(', ')}.`,422);
-    if(receipt.findings.some(f=>f.outcome==='NOT_APPLICABLE'&&['product_physical_truth','content_to_visual_proof','exact_dimensions','standalone_assets','ui_mapping_preview','source_authenticity','semantic_truth','media_coverage','variant_artwork_mapping','locked_copy','semantic_deduplication','gtk_faq_evidence'].includes(f.criterion)))throw new V2Error('QC_REQUIRED_CRITERION','Required criteria cannot be waived with NOT_APPLICABLE.',422);
+    if(receipt.findings.some(f=>f.outcome==='NOT_APPLICABLE'&&['product_physical_truth','content_to_visual_proof','exact_dimensions','standalone_assets','ui_mapping_preview','source_authenticity','semantic_truth','media_coverage','variant_artwork_mapping','locked_copy','semantic_deduplication','gtk_faq_evidence','brand_asset_expression','brand_materials_in_context'].includes(f.criterion)))throw new V2Error('QC_REQUIRED_CRITERION','Required criteria cannot be waived with NOT_APPLICABLE.',422);
     if(receipt.scope==='overall'){const issues=this.canonicalQcIssues(j,receipt.canonicalReports);if(issues.length)throw new V2Error('CANONICAL_QC_INCOMPLETE',issues.join('; '),422);}
     const qc:Qc={...receipt,reviewer:actor,attestation:'HOST_OR_HUMAN_REPORTED_NOT_SERVER_VISION',snapshotHash:j.snapshot.hash};
     return this.summary(await this.update(owner,id,revision,current=>{current.qc[receipt.scope]=qc;current.state='READY';current.blockers=[];}));
