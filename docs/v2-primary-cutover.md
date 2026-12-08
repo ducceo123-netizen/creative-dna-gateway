@@ -1,15 +1,25 @@
 # Onepage V2 at the existing UID Brands endpoint
 
-Status on 2026-12-05: prepared and tested; not deployed. Render requires sign-in again. The user's latest authorization permits replacing Onepage at the V1 endpoint while retaining Creative DNA, LDP and Train there. It does not authorize production database changes or weaker authentication.
+The combined endpoint and brand-materials release were verified live on 2026-12-08 at commit `a405afb3b6db38b80ac55715ed9702104a84f450`. The user's authorization permits replacing Onepage at the V1 endpoint while retaining Creative DNA, LDP and Train there. It does not authorize production database changes or weaker authentication. The fixed-package compatibility revision described below requires its own tested commit and deployment attestation.
 
 ## Routing and retained behavior
 
 - Primary remains `https://uid-brands-gateway-preview.onrender.com/api/mcp`. The migration branch defaults `UID_MCP_PRIMARY` to `v2`; an explicit `v1` restores the original primary handler.
-- Primary advertises 17 V2 Onepage tools and all 25 V1 tool descriptors. The legacy `compile_onepage_job` descriptor returns `ONEPAGE_V2_REQUIRED` guidance without creating a job or running an old Onepage flow. Its REST route remains unchanged for the V2 canonical compiler.
+- Primary advertises 17 V2 Onepage tools and all 25 V1 tool descriptors. The legacy `compile_onepage_job` returns a successful read-only bootstrap, with `jobCreated:false`, `executionStarted:false` and `rulesLoaded:false`. Its next action uses the actual V2 tools; it does not run an old Onepage flow. Its REST route remains unchanged for the V2 canonical compiler.
 - `/api/mcp-v1` serves the complete original V1 MCP handler, tools and resources. This backup route shares the V1 service's failure domain; it is not a separate high-availability service. The exact original source is also backed up independently.
 - `/api/mcp-member`, member admission, private-reference/EO checks, Creative DNA, LDP, explicit Train-to-Pending, admin routes, templates and all other REST routes retain their original behavior.
 - V2 calls go only to `https://uid-brands-architecture-v2-test.onrender.com/api/mcp`. Its origin, Docker runtime, compiler dependency, durable storage and credentials are not transplanted into V1. No database migration or production database write is needed.
-- Clients must refresh tool discovery after deployment. Cached V1 compiler calls receive migration guidance instead of silently performing a mutating V2 start.
+- Fixed plugin packages continue to use the same endpoint and legacy input schema. Cached compiler calls receive successful continuation guidance instead of an error or a hidden mutating start.
+
+## Fixed admin-installed package
+
+`UID_Brands_Happyuid_Plugin.zip` remains unchanged, SHA-256 `9de5a5aab6072d43e8e1198c931ae265fe0c4f49de429fabe9ffdc958a1b6132`. It contains a remote endpoint and instructions, not a bundled backend or tool inventory. Future compatible server upgrades require no replacement ZIP. The package itself already identifies the MCP server as the source of truth.
+
+Its legacy compiler call now returns a compact transition contract. Recognized brands and supplied source/product-line fields are mapped to partial V2 inputs. The host supplies the actual user brief, authorized scope, real capabilities and a stable per-task idempotency key, or resumes a known job. Supplied research remains in the host context for validated submission; the bootstrap neither echoes large research bodies nor accepts them as inspected evidence. No canonical read, job creation, approval or execution is implied by bootstrap success. Current pinned rules must be loaded after start/resume, preserving all source, brand-materials, fixed-layout, QC and approval gates.
+
+Primary instructions remove the old compiler-first/packaging-refresh execution directives. Backup instructions and schemas remain unchanged. The compiler is still marked read-only and is never used to tunnel writes through its `research` field.
+
+An existing chat exposing only the cached 25 legacy tools still needs fresh tool discovery, usually in a new chat with the same installed package. The server cannot add callable tools to an already-cached host inventory. If V2 tools are absent, report this specific discovery limitation; do not invent execution, route mutations through a legacy read-only tool, or create independent HTML. No ZIP change is required for this condition, but automatic refresh of every host session is not guaranteed.
 
 ## Transport and access
 

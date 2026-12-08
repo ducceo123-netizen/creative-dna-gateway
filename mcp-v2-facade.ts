@@ -5,7 +5,7 @@ import { forwardV2Request, V2_MCP_TOOL_NAMES, V2UpstreamTransportError } from '.
 export const MCP_PRIMARY_ORIGIN = 'https://uid-brands-gateway-preview.onrender.com';
 export const MCP_BACKUP_PATH = '/api/mcp-v1';
 export const V2_ARTIFACT_ORIGIN = 'https://uid-brands-architecture-v2-test.onrender.com';
-export const V2_ROUTING_GUIDANCE = 'UID BRANDS PRIMARY: Onepage execution uses the onepage_* V2 tools at this same endpoint. Start a new authorized Onepage with onepage_start; resume an existing V2 job with onepage_get_state. Follow continuation through the complete authorized outcome; research and content are intermediate unless the user requested partial scope. A named product line is sufficient for backend source resolution; do not ask for collection/product URLs before attempting it. Do not use the legacy compile_onepage_job tool as an alternative workflow or create standalone HTML when rules are unavailable. Creative DNA lookup, LDP, Train, launcher and supporting reference/EO tools remain available here with their existing authorization. Use exact tool-returned downloadUrl or uid-v2 resources/read for downloads. For uploads larger than the MCP limit, POST actual bytes to https://uid-brands-architecture-v2-test.onrender.com/v2/jobs/{jobId}/artifacts with the same credential; no credentials are translated. Onepage continues to use shared public test storage with seven-day expiry; anonymous approvals are not verified member identity. Existing V2 private credentials remain separate; V1 member credentials are never downgraded to anonymous. Canonical production data and pending-training behavior remain unchanged.';
+export const V2_ROUTING_GUIDANCE = 'UID BRANDS PRIMARY: Onepage execution uses the onepage_* V2 tools at this same endpoint. Start a new authorized Onepage with onepage_start; resume an existing V2 job with onepage_get_state. Fixed plugin packages may first call compile_onepage_job: this is a supported read-only bootstrap, not execution or a rules snapshot. Follow its next action using the actual user brief, task scope and host capabilities; do not stop at the bootstrap response or ask permission merely to continue authorized work. The current pinned V2 context governs Onepage rules and quality gates, including GTK/FAQ selection and desktop/mobile visual review, even when older bundled instructions differ. Follow continuation through the complete authorized outcome; research and content are intermediate unless the user requested partial scope. A named product line is sufficient for backend source resolution; do not ask for collection/product URLs before attempting it. Do not use the legacy compile_onepage_job tool as an alternative workflow or create standalone HTML when rules are unavailable. Creative DNA lookup, LDP, Train, launcher and supporting reference/EO tools remain available here with their existing authorization. Use exact tool-returned downloadUrl or uid-v2 resources/read for downloads. For uploads larger than the MCP limit, POST actual bytes to https://uid-brands-architecture-v2-test.onrender.com/v2/jobs/{jobId}/artifacts with the same credential; no credentials are translated. Onepage continues to use shared public test storage with seven-day expiry; anonymous approvals are not verified member identity. Existing V2 private credentials remain separate; V1 member credentials are never downgraded to anonymous. Canonical production data and pending-training behavior remain unchanged.';
 
 export function primaryUsesV2(env: NodeJS.ProcessEnv = process.env) {
   // The migration branch promotes V2; an explicit v1 value restores primary V1 routing.
@@ -15,8 +15,18 @@ export function primaryUsesV2(env: NodeJS.ProcessEnv = process.env) {
 }
 
 export function combinedInstructions(legacy: string) {
+  // Retain shared quality and non-Onepage guidance, but remove the three legacy
+  // execution directives that would send a fixed-package host back to V1.
+  // The backup receives the untouched original instructions.
+  const compatibleLegacy = legacy
+    .replace('Use canonical Creative DNA / compile_onepage_job / strict Onepage template binding and real image QC',
+      'Use canonical Creative DNA for lookup; Onepage execution, strict template binding and real image QC follow the V2 job context')
+    .replace('For Onepage execution, prefer compile_onepage_job first; use resolve_creative_dna when full canonical detail is needed.',
+      'For Onepage execution, continue with onepage_start or resume the existing V2 job, then load its pinned stage context. compile_onepage_job only prepares this transition.')
+    .replace('Before Onepage packaging, refresh compile_onepage_job and require a ready packaging_contract.',
+      'Before Onepage packaging, resume the same V2 job and use onepage_package only when its current gates and explicit approval requirements are satisfied. The pinned V2 packaging contract controls filenames and delivery.');
   return V2_ROUTING_GUIDANCE + '\nONEPAGE V2 CONTRACT: ' + contract.instructions
-    + '\nLEGACY GUIDANCE FOR CREATIVE DNA LOOKUP, LDP, TRAIN, LAUNCHER AND SUPPORTING REFERENCES ONLY (Onepage execution follows the V2 contract above): ' + legacy;
+    + '\nLEGACY GUIDANCE FOR CREATIVE DNA LOOKUP, LDP, TRAIN, LAUNCHER AND SUPPORTING REFERENCES ONLY (Onepage execution follows the V2 contract above): ' + compatibleLegacy;
 }
 
 export function createPrimaryAwareServer(useV2: boolean, identity: ConstructorParameters<typeof McpServer>[0], options: ConstructorParameters<typeof McpServer>[1]) {
@@ -50,14 +60,6 @@ export function isV2McpRequest(body: unknown): boolean {
   const value = body as { method?: string; params?: { name?: string; uri?: string } };
   return value.method === 'tools/call' && V2_MCP_TOOL_NAMES.includes(value.params?.name as any)
     || value.method === 'resources/read' && typeof value.params?.uri === 'string' && value.params.uri.startsWith('uid-v2://');
-}
-
-export function legacyCompilerMigration() {
-  return { isError: true, content: [{ type: 'text' as const, text: JSON.stringify({ error: {
-    code: 'ONEPAGE_V2_REQUIRED', message: 'Onepage now runs through onepage_start at this same endpoint. This legacy read-only call did not create or modify a job.',
-    recovery: { tool: 'onepage_start', resumeTool: 'onepage_get_state', preserveExistingJob: true,
-      instruction: 'Use the existing user brief and actual host capabilities; a product-line name or same-brand source URL is enough. Preserve the original task scope. Load the complete pinned stage context and continue within the same authorized task. Never infer approval or image inspection.' },
-  } }) }] };
 }
 
 export function createV2ForwardHandler(forward: typeof forwardV2Request = forwardV2Request) {

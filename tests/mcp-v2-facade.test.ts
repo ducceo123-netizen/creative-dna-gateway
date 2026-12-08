@@ -47,7 +47,15 @@ test('combined discovery preserves all25 V1 capabilities and advertises17 V2 too
     assert.equal(main.response.status,200,main.text);assert.equal(backup.response.status,200,backup.text);
     assert.equal(main.packet.result.tools.length,42);assert.equal(backup.packet.result.tools.length,25);
     const mainNames=new Set(main.packet.result.tools.map((t:any)=>t.name));
-    for(const tool of backup.packet.result.tools)assert(mainNames.has(tool.name));
+    for(const tool of backup.packet.result.tools){
+      assert(mainNames.has(tool.name));
+      const primary=main.packet.result.tools.find((t:any)=>t.name===tool.name);
+      if(tool.name==='compile_onepage_job'){
+        assert.deepEqual(primary.inputSchema,tool.inputSchema,'fixed-package inputs stay compatible');
+        assert.deepEqual(primary.annotations,tool.annotations,'bootstrap remains honestly read-only');
+        assert.equal(primary.annotations.readOnlyHint,true);
+      }else assert.deepEqual(primary,tool,'non-Onepage capabilities remain unchanged');
+    }
     for(const tool of V2_MCP_CONTRACT.tools)assert.deepEqual(main.packet.result.tools.find((t:any)=>t.name===tool.name),tool);
     const initialization={protocolVersion:'2025-11-25',capabilities:{},clientInfo:{name:'cutover-test',version:'1'}};
     const init=await f.rpc('initialize',initialization),old=await f.rpc('initialize',initialization,'/api/mcp-v1');
@@ -55,14 +63,56 @@ test('combined discovery preserves all25 V1 capabilities and advertises17 V2 too
     assert.match(init.packet.result.instructions,/Onepage execution uses the onepage_\* V2 tools/);
     assert.match(init.packet.result.instructions,/seven-day expiry/);
     assert.match(init.packet.result.instructions,/429.*never permits independent HTML/);
+    assert.match(init.packet.result.instructions,/Fixed plugin packages/);
+    assert.match(init.packet.result.instructions,/older bundled instructions differ/);
+    assert.doesNotMatch(init.packet.result.instructions,/For Onepage execution, prefer compile_onepage_job first|Before Onepage packaging, refresh compile_onepage_job/);
+    assert.match(old.packet.result.instructions,/For Onepage execution, prefer compile_onepage_job first/);
+    assert.match(old.packet.result.instructions,/Before Onepage packaging, refresh compile_onepage_job/);
     const resources=await f.rpc('resources/list'),oldResources=await f.rpc('resources/list',{},'/api/mcp-v1');
     assert.deepEqual(resources.packet.result,oldResources.packet.result);
     const templates=await f.rpc('resources/templates/list');
     assert.deepEqual(templates.packet.result.resourceTemplates,V2_MCP_CONTRACT.resourceTemplates);
-    const migrated=await f.rpc('tools/call',{name:'compile_onepage_job',arguments:{brand:'pawfecthouse'}});
-    assert.equal(migrated.packet.result.isError,true);assert.match(migrated.text,/ONEPAGE_V2_REQUIRED/);
-    assert.equal(forwarded,0,'discovery, backup and migration guidance cannot invoke upstream or create jobs');
+    const bootstrap=await f.rpc('tools/call',{name:'compile_onepage_job',arguments:{brand:'pawfecthouse'}});
+    assert.equal(bootstrap.packet.result.isError,false);
+    const prepared=JSON.parse(bootstrap.packet.result.content[0].text);
+    assert.equal(prepared.executionStarted,false);assert.equal(prepared.jobCreated,false);assert.equal(prepared.rulesLoaded,false);
+    assert.equal(prepared.nextAction.tool,'onepage_start');
+    assert.doesNotMatch(bootstrap.text,/ONEPAGE_V2_REQUIRED/);
+    assert.equal(forwarded,0,'discovery, backup and read-only bootstrap cannot invoke upstream or create jobs');
   }finally{await f.close();}
+});
+
+test('fixed-package legacy call continues through genuine V2 tools without hidden writes or loss of input',async()=>{
+  const forwarded:any[]=[];
+  const f=await setup(async request=>{
+    const packet=await request.json();forwarded.push({packet,authorization:request.headers.get('authorization')});
+    return Response.json({jsonrpc:'2.0',id:packet.id,result:{isError:false,content:[{type:'text',text:JSON.stringify({synthetic:true,jobId:'synthetic-fixture-only'})}]}});
+  });
+  const originalFetch=globalThis.fetch;let externalCalls=0;
+  globalThis.fetch=(input,init)=>{
+    const url=new URL(typeof input==='string'?input:input instanceof URL?input.href:input.url);
+    if(url.origin!==f.origin){externalCalls++;throw new Error('Bootstrap must not fetch canonical data or start jobs');}
+    return originalFetch(input,init);
+  };
+  try{
+    // These are the existing ZIP's fields; no new package or hidden write envelope.
+    const oldArgs={brand:'SoulPrise',product_line:'Synthetic line',source_type:'auto',theme:'Preserve this user theme',research:{privateDraft:'Do not echo this private draft'}};
+    const boot=await f.rpc('tools/call',{name:'compile_onepage_job',arguments:oldArgs});
+    assert.equal(boot.response.status,200);assert.equal(boot.packet.result.isError,false);assert.equal(forwarded.length,0);
+    const data=JSON.parse(boot.packet.result.content[0].text);
+    assert.deepEqual(data.nextAction.partialArguments,{brand:'soulprise',productLine:'Synthetic line',sourceType:'auto'});
+    assert.equal(data.research.supplied,true);assert.equal(data.research.acceptedAsEvidence,false);
+    assert.equal(data.briefContext.theme,oldArgs.theme);assert.doesNotMatch(boot.text,/Do not echo this private draft/);
+    const args={...data.nextAction.partialArguments,brief:'Synthetic research-only fixture',executionMode:'research_only',idempotencyKey:'synthetic-task-one',capabilities:{artifactTransfer:false,imageInspection:false,videoPlayback:false}};
+    const start=await f.rpc('tools/call',{name:data.nextAction.tool,arguments:args},'/api/mcp',{Authorization:'Bearer synthetic-unchanged'});
+    assert.equal(start.response.status,200);assert.equal(start.response.headers.get('x-uid-onepage-backend'),'v2');
+    assert.equal(forwarded.length,1);assert.deepEqual(forwarded[0].packet.params.arguments,args);assert.equal(forwarded[0].authorization,'Bearer synthetic-unchanged');
+    // Legacy bootstrap stays callable under modern MCP metadata as well.
+    const meta={[PROTOCOL_VERSION_META_KEY]:'2026-07-28',[CLIENT_INFO_META_KEY]:{name:'fixed-package-test',version:'1'},[CLIENT_CAPABILITIES_META_KEY]:{}};
+    const modern=await f.rpc('tools/call',{name:'compile_onepage_job',arguments:{brand:'GiftSoul'},_meta:meta},'/api/mcp',{'MCP-Protocol-Version':'2026-07-28','Mcp-Method':'tools/call','Mcp-Name':'compile_onepage_job'});
+    assert.equal(modern.response.status,200);assert.equal(modern.packet.result.isError,false);assert.equal(forwarded.length,1);
+    assert.equal(externalCalls,0,'legacy entry performs no canonical or other remote fetch');
+  }finally{globalThis.fetch=originalFetch;await f.close();}
 });
 
 test('modern MCP metadata, legacy methods and explicit v1 rollback use SDK transport',async()=>{
@@ -98,6 +148,15 @@ test('V2 bypasses only old shared-IP admission, preserves errors/bytes/auth and 
     assert.equal(sent[1].authorization,'Bearer unchanged');assert.equal(calls,2);
     // V1 protocol discovery retains an independent bounded budget.
     assert.equal((await f.rpc('tools/list')).response.status,200);
+    const bootstrap=await f.rpc('tools/call',{name:'compile_onepage_job',arguments:{brand:'SoulPrise'}});
+    assert.equal(bootstrap.response.status,200);assert.equal(bootstrap.packet.result.isError,false);
+    assert.equal(calls,2,'bootstrap is local guidance despite the exhausted legacy budget');
+    for(let i=0;i<125;i++)checkRateLimit('mcp-bootstrap:127.0.0.1');
+    const exhausted=await f.rpc('tools/call',{name:'compile_onepage_job',arguments:{brand:'SoulPrise'}});
+    assert.equal(exhausted.response.status,429,'bootstrap has its own bounded admission');
+    assert(exhausted.response.headers.get('retry-after'));
+    assert.equal((await f.rpc('tools/list')).response.status,200,'bootstrap cannot consume discovery admission');
+    assert.equal(calls,2);
   }finally{await f.close();}
 });
 

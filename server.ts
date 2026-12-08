@@ -38,7 +38,8 @@ import { registerPrivateReferenceRoutes } from "./uid-private-reference-proxy.ts
 import { readBoundedReferenceBytes } from "./supabase/functions/_shared/private-reference-access.ts";
 import { registerMuseRoutes } from "./uid-muse.ts";
 import { getWebsiteBrandUiSkill, WEBSITE_BRAND_UI_SECTIONS, WEBSITE_BRAND_UI_TOOL_DESCRIPTION } from "./uid-website-brand-ui.ts";
-import { createPrimaryAwareServer, primaryUsesV2, createV2ForwardHandler, isV2McpRequest, legacyCompilerMigration, MCP_PRIMARY_ORIGIN, MCP_BACKUP_PATH, V2_MCP_CONTRACT } from './mcp-v2-facade.ts';
+import { createPrimaryAwareServer, primaryUsesV2, createV2ForwardHandler, isV2McpRequest, MCP_PRIMARY_ORIGIN, MCP_BACKUP_PATH, V2_MCP_CONTRACT } from './mcp-v2-facade.ts';
+import { legacyOnepageBootstrap, LEGACY_ONEPAGE_BOOTSTRAP_DESCRIPTION } from './onepage-legacy-bootstrap.ts';
 
 const DEFAULT_UPSTREAM_URL = "https://wuonwttmkadwsmefjukv.supabase.co/functions/v1/creative-dna-public";
 
@@ -1248,9 +1249,9 @@ export function createMcpServer(requestAuthorization?: string | null, options: {
 
   // Preferred Onepage compiler: compact execution contract, no canonical mutation
   server.registerTool("compile_onepage_job",uidProgressTool("compile_onepage_job", {
-    title:"Compile Onepage Job",description:options.onepageV2 ? 'Legacy compatibility guidance only. Onepage execution now uses onepage_start at this same endpoint. This tool returns ONEPAGE_V2_REQUIRED without creating or modifying a job.' : COMPILE_ONEPAGE_DESC,
+    title:"Compile Onepage Job",description:options.onepageV2 ? LEGACY_ONEPAGE_BOOTSTRAP_DESCRIPTION : COMPILE_ONEPAGE_DESC,
     inputSchema:{brand:z.string().trim().min(1).max(100),source_url:z.string().trim().max(2000).optional(),source_type:z.enum(["auto","product","collection"]).optional(),theme:z.string().trim().max(120).optional(),product_line:z.string().trim().max(160).optional(),research:z.unknown().optional().describe(RESEARCH_INPUT_SCHEMA.description)},annotations:READ_ONLY_TOOL_ANNOTATIONS
-  }),async({brand,source_url,source_type,theme,research,product_line})=>{if(options.onepageV2)return legacyCompilerMigration();try{const u=await compileOnepageJob(brand,source_url,source_type,theme,research,product_line,requestAuthorization);return withUidProgress({content:[{type:"text",text:JSON.stringify(u.data)}],isError:!u.ok}, "research")}catch(err:any){return withUidProgress({content:[{type:"text",text:JSON.stringify({error:sanitizePublicError(err,"Unable to compile Onepage job")})}],isError:true}, "research")}});
+  }),async({brand,source_url,source_type,theme,research,product_line})=>{if(options.onepageV2)return legacyOnepageBootstrap({brand,source_url,source_type,theme,research,product_line});try{const u=await compileOnepageJob(brand,source_url,source_type,theme,research,product_line,requestAuthorization);return withUidProgress({content:[{type:"text",text:JSON.stringify(u.data)}],isError:!u.ok}, "research")}catch(err:any){return withUidProgress({content:[{type:"text",text:JSON.stringify({error:sanitizePublicError(err,"Unable to compile Onepage job")})}],isError:true}, "research")}});
 
   // Global image-quality lane, independent of brand DNA and usable by all UID visual tasks.
   server.registerTool("get_human_realism_references",uidProgressTool("get_human_realism_references",{
@@ -1431,7 +1432,10 @@ export function createApp(options: { onepageV2?: boolean; v2Forward?: (request: 
     }
 
     const protocolOnly = onepageV2 && req.path === '/mcp' && req.body?.method !== 'tools/call';
-    const ip = (protocolOnly ? 'mcp-discovery:' : '') + getClientIp(req);
+    // The fixed-package bootstrap is local read-only guidance, not a canonical
+    // load. Give it a bounded bucket independent of expensive legacy traffic.
+    const bootstrapOnly = onepageV2 && req.path === '/mcp' && req.body?.method === 'tools/call' && req.body?.params?.name === 'compile_onepage_job';
+    const ip = (protocolOnly ? 'mcp-discovery:' : bootstrapOnly ? 'mcp-bootstrap:' : '') + getClientIp(req);
     const limit = checkRateLimit(ip);
 
     res.setHeader("RateLimit-Limit", String(MAX_REQUESTS_PER_WINDOW));
@@ -2399,7 +2403,7 @@ export function createApp(options: { onepageV2?: boolean; v2Forward?: (request: 
       onepageBackend:onepageV2?'v2':'v1',
       backupUrl:CANONICAL_PRODUCTION_ORIGIN+MCP_BACKUP_PATH,
       ...(onepageV2?{onepageStorage:{mode:'public-test',shared:true,ttlDays:7},onepageTools:V2_MCP_CONTRACT.tools}:{}),
-      tools: TOOL_DEFINITIONS.map(({ name, title, description, annotations }) => ({ name, title, description:name==='compile_onepage_job'&&onepageV2?'Compatibility guidance only; use onepage_start.':description, annotations })),
+      tools: TOOL_DEFINITIONS.map(({ name, title, description, annotations }) => ({ name, title, description:name==='compile_onepage_job'&&onepageV2?LEGACY_ONEPAGE_BOOTSTRAP_DESCRIPTION:description, annotations })),
     });
   });
 
