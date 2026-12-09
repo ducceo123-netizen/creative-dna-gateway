@@ -20,6 +20,7 @@ import { activeContentApprovalPolicy } from './source-research.ts';
 import { EXECUTION_MODES, scopeFinished, assertExecutionScope, continuation } from './execution-policy.ts';
 import { renderOnepage, packageOnepage, createPreviewBundle, validateAssetBytes, type DeliveryInput, type RenderedOnepage } from './delivery.ts';
 import { readStoredZip } from './delivery-zip.ts';
+import { validateEvidenceVerification, type EvidenceVerification } from './evidence-verification.ts';
 
 export type MaybePromise<T> = T | Promise<T>;
 export interface JobStore {
@@ -35,6 +36,7 @@ export interface ArtifactStore {
   get(owner:string,jobId:string,sha256:string):MaybePromise<Buffer>;
   getMany?(owner:string,jobId:string,sha256s:string[]):MaybePromise<Array<ArtifactReceipt&{bytes:Buffer}>>;
   put(owner:string,jobId:string,bytes:Buffer,mime:string):MaybePromise<ArtifactReceipt>;
+  getEvidenceVerification?(owner:string,jobId:string,sha256:string):MaybePromise<EvidenceVerification|undefined>;
 }
 export interface CompileInput {brand:string;source_url?:string;source_type?:string;product_line?:string;theme?:string;research?:unknown}
 export interface OrchestratorOptions {
@@ -112,6 +114,14 @@ function namedProductScope(input:z.infer<typeof StartSchema>,research?:Record<st
 /** Backend state and deterministic gates. The host still supplies research, creative work and real visual review. */
 export class OnepageOrchestrator {
   constructor(private options:OrchestratorOptions){}
+  private retentionMetadata(){
+    return this.options.artifacts.getEvidenceVerification?{artifactRetention:{
+      mode:'hybrid-evidence-receipts',sourceAndReferenceBytes:'New evidence uploads are decoded and hashed transiently; raw bytes are not retained. Existing durable artifacts remain available until job expiry.',
+      visualInspectionRequired:true,verificationIsVisualInspection:false,
+      generatedOutputBytes:'Slot assets, rendered previews and delivery packages require persisted actual bytes.',
+      instruction:'Keep source/reference images in the host for genuine visual inspection or retransmission. An evidence verification is not an image download or approval.',
+    }}:{};
+  }
   // Only pure canonical computation is reused. Every external operation still reads
   // the current owner-scoped job and enforces expiry/revision before cache access.
   private contexts=new VerifiedContextCache();
@@ -173,14 +183,14 @@ export class OnepageOrchestrator {
     return this.summary(j);
   }
   async state(owner:string,id:string){return this.summary(await this.read(owner,id));}
-  summary(j:OnepageJob){this.jobAssessment(j);const named=namedProductScope(j.input,j.research,j.productTypeScope,j.source),context=this.contextMetadata(j);const flow=continuation({jobId:j.jobId,revision:j.storageRevision,state:j.state,mode:j.input.executionMode,completed:j.completed,stage:currentStep(j),contextLoaded:context.loaded,blockers:j.blockers,sourceStatus:j.source?.resolution.status,sourceRetryable:j.source?.resolution.retryable,sourceRetryCount:j.sourceRetryCount,retryAfterSeconds:j.source?.resolution.retry_after_ms==null?null:Math.ceil(j.source.resolution.retry_after_ms/1000)});const {instruction,...flowState}=flow;return {continuation:flowState,executionMode:j.input.executionMode??'full_outcome',...(j.source?{sourceResolution:{status:j.source.resolution.status,sourceUrl:j.source.resolution.source_url,matchedCount:j.source.resolution.matched_count,scopeHash:j.source.scopeHash,authority:j.source.resolution.evidence.authority,visibility:j.source.resolution.visibility_scope,issues:j.source.resolution.issues,recovery:j.source.resolution.recovery,lookup:'job:source',pixelsInspected:false}}:{}),jobId:j.jobId,storageRevision:j.storageRevision,contentRevision:j.contentRevision,state:j.state,stage:currentStep(j),context,completedSteps:j.completed,canonicalSteps:j.snapshot.packet.execution,canonicalHash:j.snapshot.hash,canonicalRevision:j.snapshot.packet.resolved,blockers:j.blockers,conflicts:j.snapshot.conflicts,mode:j.plan?.mode??null,productLine:j.input.productLine??null,sourceUrl:named.sourceUrl??null,namedScopeRequired:!j.input.sourceUrl&&!!j.input.productLine,namedScopeIssues:named.issues,planHash:j.planHash??null,expectedSlots:j.plan?requiredSlots(j).map((a:any)=>a.slot):[],assets:Object.fromEntries(Object.entries(j.assets).map(([k,a])=>[k,{sha256:a.sha256,width:a.width,height:a.height,format:a.format}])),render:j.render?{inputHash:j.render.inputHash,desktop:j.render.desktop,mobile:j.render.mobile,htmlArtifact:j.render.htmlArtifact,cssArtifact:j.render.cssArtifact,previewBundle:j.render.previewBundle,visualQcPerformed:false}:null,delivery:j.delivery??null,approvals:j.approvals,evidenceIds:(j.research?.sources??[]).map((r:any)=>r.id),referenceIds:j.references.map(r=>r.id),qcScopes:Object.keys(j.qc),expiresAt:j.expiresAt,nextAction:instruction,testMode:true,semanticInspection:'HOST_OR_HUMAN_REPORTED_NOT_SERVER_VISION'};}
+  summary(j:OnepageJob){this.jobAssessment(j);const named=namedProductScope(j.input,j.research,j.productTypeScope,j.source),context=this.contextMetadata(j);const flow=continuation({jobId:j.jobId,revision:j.storageRevision,state:j.state,mode:j.input.executionMode,completed:j.completed,stage:currentStep(j),contextLoaded:context.loaded,blockers:j.blockers,sourceStatus:j.source?.resolution.status,sourceRetryable:j.source?.resolution.retryable,sourceRetryCount:j.sourceRetryCount,retryAfterSeconds:j.source?.resolution.retry_after_ms==null?null:Math.ceil(j.source.resolution.retry_after_ms/1000)});const {instruction,...flowState}=flow;return {...this.retentionMetadata(),continuation:flowState,executionMode:j.input.executionMode??'full_outcome',...(j.source?{sourceResolution:{status:j.source.resolution.status,sourceUrl:j.source.resolution.source_url,matchedCount:j.source.resolution.matched_count,scopeHash:j.source.scopeHash,authority:j.source.resolution.evidence.authority,visibility:j.source.resolution.visibility_scope,issues:j.source.resolution.issues,recovery:j.source.resolution.recovery,lookup:'job:source',pixelsInspected:false}}:{}),jobId:j.jobId,storageRevision:j.storageRevision,contentRevision:j.contentRevision,state:j.state,stage:currentStep(j),context,completedSteps:j.completed,canonicalSteps:j.snapshot.packet.execution,canonicalHash:j.snapshot.hash,canonicalRevision:j.snapshot.packet.resolved,blockers:j.blockers,conflicts:j.snapshot.conflicts,mode:j.plan?.mode??null,productLine:j.input.productLine??null,sourceUrl:named.sourceUrl??null,namedScopeRequired:!j.input.sourceUrl&&!!j.input.productLine,namedScopeIssues:named.issues,planHash:j.planHash??null,expectedSlots:j.plan?requiredSlots(j).map((a:any)=>a.slot):[],assets:Object.fromEntries(Object.entries(j.assets).map(([k,a])=>[k,{sha256:a.sha256,width:a.width,height:a.height,format:a.format}])),render:j.render?{inputHash:j.render.inputHash,desktop:j.render.desktop,mobile:j.render.mobile,htmlArtifact:j.render.htmlArtifact,cssArtifact:j.render.cssArtifact,previewBundle:j.render.previewBundle,visualQcPerformed:false}:null,delivery:j.delivery??null,approvals:j.approvals,evidenceIds:(j.research?.sources??[]).map((r:any)=>r.id),referenceIds:j.references.map(r=>r.id),qcScopes:Object.keys(j.qc),expiresAt:j.expiresAt,nextAction:instruction,testMode:true,semanticInspection:'HOST_OR_HUMAN_REPORTED_NOT_SERVER_VISION'};}
   async getStageContext(owner:string,id:string){
     const j=await this.read(owner,id);notCancelled(j);const assessment=this.jobAssessment(j);
     const step=currentStep(j),bundle=this.contexts.get(owner,id,j.snapshot,step,{templateMode:j.plan?.mode});
     const candidates=[...j.snapshot.packet.execution,...EXTRAS].filter(candidate=>contextStage(candidate)===bundle.stage);
     const unchanged=candidates.every(candidate=>isDeepStrictEqual(j.coverage[candidate],bundle.receipt));
     const updated=unchanged?j:await this.update(owner,id,j.storageRevision,current=>{for(const candidate of candidates)current.coverage[candidate]=bundle.receipt;});
-    return {...bundle,...(j.assessment?{derivedAssessment:{authority:assessment.authority,canonicalHash:assessment.canonicalHash,sourceScopeHash:assessment.sourceScopeHash,source_issues:assessment.source_issues,contentApprovalPolicy:assessment.contentApprovalPolicy,readiness:assessment.readiness,...(['research','content','allocation'].includes(bundle.stage)?{research_validation:assessment.research_validation,content_plan_assessment:assessment.content_plan_assessment}:{}),lookup:'job:assessment'}}:{}),jobId:id,storageRevision:updated.storageRevision,contentRevision:j.contentRevision,step,artifacts:Object.fromEntries(Object.entries(j.assets).map(([slot,a])=>[slot,a.sha256])),researchHash:j.researchHash??null,jobLookups:['job:plan','job:research','job:inspections','job:references','job:productTypeScope','job:source','job:assessment','qc-requirements:research','qc-requirements:content','qc-requirements:asset:<slot>','qc-requirements:overall'],approvalPolicy:{contentReviewRequired:this.contentApprovalRequired(j),finalAndPackageApprovalRequired:true}};
+    return {...bundle,...this.retentionMetadata(),...(j.assessment?{derivedAssessment:{authority:assessment.authority,canonicalHash:assessment.canonicalHash,sourceScopeHash:assessment.sourceScopeHash,source_issues:assessment.source_issues,contentApprovalPolicy:assessment.contentApprovalPolicy,readiness:assessment.readiness,...(['research','content','allocation'].includes(bundle.stage)?{research_validation:assessment.research_validation,content_plan_assessment:assessment.content_plan_assessment}:{}),lookup:'job:assessment'}}:{}),jobId:id,storageRevision:updated.storageRevision,contentRevision:j.contentRevision,step,artifacts:Object.fromEntries(Object.entries(j.assets).map(([slot,a])=>[slot,a.sha256])),researchHash:j.researchHash??null,jobLookups:['job:plan','job:research','job:inspections','job:references','job:productTypeScope','job:source','job:assessment','qc-requirements:research','qc-requirements:content','qc-requirements:asset:<slot>','qc-requirements:overall'],approvalPolicy:{contentReviewRequired:this.contentApprovalRequired(j),finalAndPackageApprovalRequired:true}};
   }
   async getFullContext(owner:string,id:string){const j=await this.read(owner,id);return {jobId:id,snapshotHash:j.snapshot.hash,packet:fullContext(j.snapshot)};}
   async getRuleOrEvidence(owner:string,id:string,path:string){return this.ruleOrEvidenceFromJob(await this.read(owner,id),path);}
@@ -212,6 +222,14 @@ export class OnepageOrchestrator {
     const verifiedArtifacts=new Set<string>();
     const verifyArtifact=async(artifactHash:string,reference=false)=>{
       if(verifiedArtifacts.has(artifactHash))return;
+      const proof=await this.options.artifacts.getEvidenceVerification?.(owner,id,artifactHash);
+      if(proof!==undefined){
+        // Server-issued technical verification replaces durable research bytes
+        // only. Source/item scope, actual inspection and current canonical/QC
+        // validation below remain mandatory; invalid proofs never fall back.
+        validateEvidenceVerification(proof,j,artifactHash);
+        verifiedArtifacts.add(artifactHash);return;
+      }
       const bytes=await this.options.artifacts.get(owner,id,artifactHash);
       if(!bytes.length||hash(bytes)!==artifactHash)throw new V2Error(reference?'REFERENCE_BYTES_MISMATCH':'EVIDENCE_BYTES_MISMATCH',reference?'Reference bytes mismatch.':'Evidence bytes do not match the submitted receipt.');
       await preflightAsset(bytes,{expected_sha256:artifactHash});

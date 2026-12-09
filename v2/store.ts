@@ -4,6 +4,7 @@ import { dirname, resolve } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { boundedId, hash, safeJson, V2Error } from './core.ts';
 import { MAX_ZIP_ARCHIVE_BYTES } from './delivery-zip.ts';
+import { validateEvidenceVerification, sameEvidenceTechnicalFields, type EvidenceVerification } from './evidence-verification.ts';
 
 export type StoredJob = Record<string, any> & { jobId: string; owner: string; storageRevision: number; createdAt: string; updatedAt: string; expiresAt: string };
 export type OperationKey = { key: string; requestHash: string };
@@ -41,6 +42,7 @@ export class SqliteStore {
       CREATE TABLE IF NOT EXISTS history(job TEXT NOT NULL,revision INTEGER NOT NULL,document TEXT NOT NULL,PRIMARY KEY(job,revision),FOREIGN KEY(job) REFERENCES jobs(id) ON DELETE CASCADE);
       CREATE TABLE IF NOT EXISTS receipts(job TEXT NOT NULL,operation TEXT NOT NULL,request_hash TEXT NOT NULL,document TEXT NOT NULL,PRIMARY KEY(job,operation),FOREIGN KEY(job) REFERENCES jobs(id) ON DELETE CASCADE);
       CREATE TABLE IF NOT EXISTS artifacts(job TEXT NOT NULL,hash TEXT NOT NULL,mime TEXT NOT NULL,bytes BLOB NOT NULL,PRIMARY KEY(job,hash),FOREIGN KEY(job) REFERENCES jobs(id) ON DELETE CASCADE);
+      CREATE TABLE IF NOT EXISTS evidence_verifications(job TEXT NOT NULL,hash TEXT NOT NULL CHECK(length(hash)=64 AND hash NOT GLOB '*[^a-f0-9]*'),document TEXT NOT NULL,PRIMARY KEY(job,hash),FOREIGN KEY(job) REFERENCES jobs(id) ON DELETE CASCADE);
       CREATE TABLE IF NOT EXISTS leases(job TEXT PRIMARY KEY,holder TEXT NOT NULL,expires INTEGER NOT NULL,fence INTEGER NOT NULL,FOREIGN KEY(job) REFERENCES jobs(id) ON DELETE CASCADE);
       CREATE TABLE IF NOT EXISTS telemetry(id INTEGER PRIMARY KEY,job TEXT NOT NULL,event TEXT NOT NULL,created INTEGER NOT NULL,FOREIGN KEY(job) REFERENCES jobs(id) ON DELETE CASCADE);`);
   }
@@ -50,7 +52,7 @@ export class SqliteStore {
     catch (e) { this.db.exec('ROLLBACK'); throw e; }
   }
   private checkCapacity(extra: number) {
-    const row = this.db.prepare(`SELECT (SELECT coalesce(sum(length(CAST(document AS BLOB))),0) FROM jobs)+(SELECT coalesce(sum(length(CAST(document AS BLOB))),0) FROM history)+(SELECT coalesce(sum(length(CAST(document AS BLOB))),0) FROM receipts)+(SELECT coalesce(sum(length(bytes)),0) FROM artifacts)+(SELECT coalesce(sum(length(CAST(event AS BLOB))),0) FROM telemetry) AS bytes`).get()!;
+    const row = this.db.prepare(`SELECT (SELECT coalesce(sum(length(CAST(document AS BLOB))),0) FROM jobs)+(SELECT coalesce(sum(length(CAST(document AS BLOB))),0) FROM history)+(SELECT coalesce(sum(length(CAST(document AS BLOB))),0) FROM receipts)+(SELECT coalesce(sum(length(bytes)),0) FROM artifacts)+(SELECT coalesce(sum(length(CAST(document AS BLOB))),0) FROM evidence_verifications)+(SELECT coalesce(sum(length(CAST(event AS BLOB))),0) FROM telemetry) AS bytes`).get()!;
     if (Number(row.bytes) + extra > this.maxBytes) throw new V2Error('STORAGE_LIMIT', 'Isolated store is full; expire test jobs before continuing.', 507);
   }
   findByKey(owner: string, key: string, inputHash?: string): StoredJob | undefined {
@@ -158,6 +160,28 @@ export class SqliteStore {
   artifactInfo(owner: string, id: string, sha256: string): ArtifactReceipt {
     const { bytes: _bytes, ...receipt } = this.readArtifact(owner, id, sha256);
     return receipt;
+  }
+  putEvidenceVerification(owner: string, id: string, proof: EvidenceVerification): EvidenceVerification {
+    return this.transaction(() => {
+      const job = this.read(owner, id), checked = validateEvidenceVerification(proof, job, proof?.sha256);
+      const row = this.db.prepare('SELECT document FROM evidence_verifications WHERE job=? AND hash=?').get(id, checked.sha256);
+      if (row) {
+        const original = validateEvidenceVerification(JSON.parse(String(row.document)), job, checked.sha256);
+        if (!sameEvidenceTechnicalFields(original, checked)) throw new V2Error('EVIDENCE_VERIFICATION_CONFLICT', 'The stored technical verification differs for these evidence bytes.', 409);
+        return original;
+      }
+      const document = JSON.stringify(checked); this.checkCapacity(Buffer.byteLength(document, 'utf8'));
+      this.db.prepare('INSERT INTO evidence_verifications(job,hash,document) VALUES(?,?,?)').run(id, checked.sha256, document);
+      return checked;
+    });
+  }
+  getEvidenceVerification(owner: string, id: string, sha256: string): EvidenceVerification | undefined {
+    return this.transaction(() => {
+      const job = this.read(owner, id);
+      if (typeof sha256 !== 'string' || !/^[a-f0-9]{64}$/.test(sha256)) throw new V2Error('ASSET_HASH', 'Invalid evidence hash.');
+      const row = this.db.prepare('SELECT document FROM evidence_verifications WHERE job=? AND hash=?').get(id, sha256);
+      return row ? validateEvidenceVerification(JSON.parse(String(row.document)), job, sha256) : undefined;
+    }, false);
   }
   recordTelemetry(owner: string, id: string, event: Record<string, unknown>) {
     this.transaction(() => {

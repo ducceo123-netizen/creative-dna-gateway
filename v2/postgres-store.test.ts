@@ -7,6 +7,8 @@ import { PGlite } from '@electric-sql/pglite';
 import { PgStore, migratePgStore, readPgConnectionConfig, type PgPoolLike, type PgClientLike } from './postgres-store.ts';
 import { hash, V2Error } from './core.ts';
 import { HISTORY_PREFIX, encodeHistoryDocument, decodeHistoryDocument } from './history-codec.ts';
+import { createEvidenceVerification } from './evidence-verification.ts';
+import sharp from '../tools/creative-quality/sharp.ts';
 
 /** PGlite is real PostgreSQL SQL/RLS/transactions in one WASM connection. This
  * pool adapter queues checkouts to model its single-connection constraint; it
@@ -24,6 +26,37 @@ class LocalPools {
   async admin(sql:string,values?:any[]){const c=await this.connect(true);try{return await c.query(sql,values);}finally{c.release();}}
 }
 const code=(expected:string)=>(error:unknown)=>error instanceof V2Error&&error.code===expected;
+
+test('PostgreSQL evidence proofs are immutable, RLS protected, exactly charged and removed on expiry without retaining image bytes',async()=>{
+ const db=new PGlite(),pools=new LocalPools(db);try{
+  await migratePgStore(pools.pool(true));await migratePgStore(pools.pool(true));const store=new PgStore(pools.pool()),owner='tenant:evidence';
+  const job=await store.create(owner,'proof','proof',{note:'UTF-8 🎨'}),bytes=await sharp({create:{width:13,height:7,channels:3,background:'#28a078'}}).png().toBuffer(),proof=await createEvidenceVerification(job,bytes,'image/png');
+  const usage=async()=>Number((await pools.admin('SELECT bytes FROM uid_brands_v2.store_usage')).rows[0].bytes),base=await usage(),proofSize=Buffer.byteLength(JSON.stringify(proof),'utf8');
+  await assert.rejects(new PgStore(pools.pool(),{maxBytes:base+proofSize-1}).putEvidenceVerification(owner,job.jobId,proof),code('STORAGE_LIMIT'));
+  assert.equal(await usage(),base);assert.equal(await store.getEvidenceVerification(owner,job.jobId,proof.sha256),undefined);
+  const limited=new PgStore(pools.pool(),{maxBytes:base+proofSize});
+  const writes=await Promise.all(Array.from({length:8},()=>limited.putEvidenceVerification(owner,job.jobId,proof)));for(const result of writes)assert.deepEqual(result,proof);
+  assert.equal(await usage(),base+proofSize);assert.deepEqual(await store.getEvidenceVerification(owner,job.jobId,proof.sha256),proof);
+  assert.deepEqual(await store.putEvidenceVerification(owner,job.jobId,{...proof,validatedAt:new Date().toISOString()}),proof);
+  await assert.rejects(store.putEvidenceVerification(owner,job.jobId,{...proof,width:12}),code('EVIDENCE_VERIFICATION_CONFLICT'));assert.equal(await usage(),base+proofSize);
+  await assert.rejects(store.putEvidenceVerification(owner,job.jobId,{...proof,visualInspectionPerformed:true} as any),code('EVIDENCE_VERIFICATION_INVALID'));
+  await assert.rejects(store.getEvidenceVerification('tenant:other',job.jobId,proof.sha256),code('NOT_FOUND'));
+  await assert.rejects(store.getEvidenceVerification(owner,job.jobId,'bad'),code('ASSET_HASH'));assert.equal(await store.getEvidenceVerification(owner,job.jobId,'0'.repeat(64)),undefined);
+  assert.equal((await store.read(owner,job.jobId)).storageRevision,0);
+  const rows=(await pools.admin('SELECT (SELECT count(*) FROM uid_brands_v2.evidence_verifications) AS proofs,(SELECT count(*) FROM uid_brands_v2.artifacts) AS images,(SELECT count(*) FROM uid_brands_v2.history) AS history')).rows[0];assert.equal(Number(rows.proofs),1);assert.equal(Number(rows.images),0);assert.equal(Number(rows.history),1);
+  const c=await pools.pool().connect();try{
+   await c.query('BEGIN');await c.query("SELECT set_config('uid_brands_v2.owner',$1,true)",[owner]);assert.equal((await c.query('SELECT * FROM uid_brands_v2.evidence_verifications')).rows.length,1);await c.query('COMMIT');
+   for(const sql of ['UPDATE uid_brands_v2.evidence_verifications SET document=document','DELETE FROM uid_brands_v2.evidence_verifications'])await assert.rejects(c.query(sql),/permission denied/);
+   await c.query('BEGIN');await c.query("SELECT set_config('uid_brands_v2.owner','tenant:other',true)");assert.equal((await c.query('SELECT * FROM uid_brands_v2.evidence_verifications')).rows.length,0);
+   await assert.rejects(c.query('INSERT INTO uid_brands_v2.evidence_verifications(job,hash,document) VALUES($1,$2,$3)',[job.jobId,'1'.repeat(64),JSON.stringify(proof)]),/row-level security/);await c.query('ROLLBACK');
+   assert.equal((await c.query('SELECT * FROM uid_brands_v2.evidence_verifications')).rows.length,0,'pooled owner does not leak');
+  }finally{c.release();}
+  await pools.admin('UPDATE uid_brands_v2.evidence_verifications SET document=$1 WHERE job=$2',[JSON.stringify({...proof,validatorVersion:'forged'}),job.jobId]);await assert.rejects(store.getEvidenceVerification(owner,job.jobId,proof.sha256),code('EVIDENCE_VERIFICATION_INVALID'));await pools.admin('UPDATE uid_brands_v2.evidence_verifications SET document=$1 WHERE job=$2',[JSON.stringify(proof),job.jobId]);
+  await pools.admin('UPDATE uid_brands_v2.jobs SET expires=0 WHERE id=$1',[job.jobId]);await assert.rejects(store.getEvidenceVerification(owner,job.jobId,proof.sha256),code('NOT_FOUND'));
+  const expired=await pools.pool().connect();try{await expired.query('BEGIN');await expired.query("SELECT set_config('uid_brands_v2.owner',$1,true)",[owner]);assert.equal((await expired.query('SELECT * FROM uid_brands_v2.evidence_verifications')).rows.length,0);await expired.query('COMMIT');}finally{expired.release();}
+  assert.equal(await store.pruneExpired(),1);assert.equal(await usage(),0);assert.equal(Number((await pools.admin('SELECT count(*) AS n FROM uid_brands_v2.evidence_verifications')).rows[0].n),0);
+ }finally{await db.close();}
+});
 
 test('history-only compression preserves plain current jobs/receipts, exact quota, rollback and mixed-history expiry',async()=>{
  const db=new PGlite(),pools=new LocalPools(db);try{

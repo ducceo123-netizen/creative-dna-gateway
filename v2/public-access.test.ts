@@ -62,7 +62,7 @@ test('anonymous SDK HTTP discovery, job context and actual artifact bytes work i
     assert.equal(health.authRequired, false); assert.equal(health.publicSandbox, true); assert.equal(health.authMode, 'public-test');
     const init = await f.rpc('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'synthetic-public-client', version: '1' } });
     assert.equal(init.response.status, 200); assert.match(init.packet.result.instructions, /shared test data/); assert.match(init.packet.result.instructions, /not a verified person/);
-    assert.equal(init.packet.result.serverInfo.version, '0.5.0');
+    assert.equal(init.packet.result.serverInfo.version, '0.6.0');
     assert.match(init.packet.result.instructions, /429.*never permits independent HTML/);
     assert.match(init.packet.result.instructions, /complete desktop and mobile pages before overall QC/);
     const discovery = await f.rpc('tools/list');
@@ -80,7 +80,7 @@ test('anonymous SDK HTTP discovery, job context and actual artifact bytes work i
     assert.equal(current.storageRevision, context.storageRevision);
     assert.deepEqual(current.canonicalSteps, OBSERVED_EXECUTION);
     const bytes = await pixels();
-    const uploaded = payload(await f.call('onepage_upload_artifact', { jobId: started.jobId, mime: 'image/png', base64: bytes.toString('base64') }));
+    const uploaded = payload(await f.call('onepage_upload_artifact', { jobId: started.jobId, purpose: 'output', mime: 'image/png', base64: bytes.toString('base64') }));
     assert.equal(uploaded.sha256, hash(bytes)); assert.equal(uploaded.byteLength, bytes.length);
     const image = await f.call('onepage_read_artifact', { jobId: started.jobId, sha256: uploaded.sha256 });
     assert.equal(image.packet.result.content[0].type, 'image');

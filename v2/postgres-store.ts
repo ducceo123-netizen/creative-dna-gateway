@@ -5,6 +5,7 @@ import { boundedId, hash, safeJson, V2Error } from './core.ts';
 import { MAX_ZIP_ARCHIVE_BYTES } from './delivery-zip.ts';
 import { artifactBatchHashes, type StoredJob, type OperationKey, type ArtifactReceipt, type StoredArtifact } from './store.ts';
 import { encodeHistoryDocument } from './history-codec.ts';
+import { validateEvidenceVerification, sameEvidenceTechnicalFields, type EvidenceVerification } from './evidence-verification.ts';
 
 export interface PgQueryResult { rows: Record<string, any>[]; rowCount?: number | null }
 export interface PgClientLike { query(sql: string, values?: any[]): Promise<PgQueryResult>; release(): void }
@@ -42,9 +43,9 @@ export function readPgConnectionConfig(env: NodeJS.ProcessEnv = process.env, pur
 /** Explicit setup only, not startup. Call readPgConnectionConfig(env,'migration')
  * before constructing a real admin pool. Tests inject only local PGlite. */
 export async function migratePgStore(pool: PgPoolLike) {
-  const sql=await readFile(new URL('./migrations/001_isolated_v2_store.sql',import.meta.url),'utf8');
+  const migrations=await Promise.all(['001_isolated_v2_store.sql','003_evidence_verifications.sql'].map(name=>readFile(new URL('./migrations/'+name,import.meta.url),'utf8')));
   const client=await pool.connect();
-  try{await client.query('BEGIN');await client.query(sql);await client.query('COMMIT');}
+  try{await client.query('BEGIN');for(const sql of migrations)await client.query(sql);await client.query('COMMIT');}
   catch(error){try{await client.query('ROLLBACK');}catch{}throw error;}finally{client.release();}
 }
 
@@ -140,6 +141,28 @@ export class PgStore {
   async readArtifact(owner:string,id:string,sha256:string):Promise<StoredArtifact>{return (await this.readArtifacts(owner,id,[sha256]))[0];}
   async getArtifact(owner:string,id:string,sha256:string):Promise<Buffer>{return (await this.readArtifact(owner,id,sha256)).bytes;}
   async artifactInfo(owner:string,id:string,sha256:string):Promise<ArtifactReceipt>{const {bytes:_bytes,...receipt}=await this.readArtifact(owner,id,sha256);return receipt;}
+  async putEvidenceVerification(owner:string,id:string,proof:EvidenceVerification):Promise<EvidenceVerification>{
+    return this.transaction(owner,true,async c=>{
+      const job=await this.readRow(c,owner,id),checked=validateEvidenceVerification(proof,job,proof?.sha256);
+      const row=(await c.query(`SELECT document FROM ${SCHEMA}.evidence_verifications WHERE job=$1 AND hash=$2`,[id,checked.sha256])).rows[0];
+      if(row){
+        const original=validateEvidenceVerification(JSON.parse(row.document),job,checked.sha256);
+        if(!sameEvidenceTechnicalFields(original,checked))throw new V2Error('EVIDENCE_VERIFICATION_CONFLICT','The stored technical verification differs for these evidence bytes.',409);
+        return original;
+      }
+      const document=JSON.stringify(checked);await this.allocate(c,Buffer.byteLength(document,'utf8'));
+      await c.query(`INSERT INTO ${SCHEMA}.evidence_verifications(job,hash,document) VALUES($1,$2,$3)`,[id,checked.sha256,document]);
+      return checked;
+    });
+  }
+  async getEvidenceVerification(owner:string,id:string,sha256:string):Promise<EvidenceVerification|undefined>{
+    return this.transaction(owner,false,async c=>{
+      const job=await this.readRow(c,owner,id);
+      if(typeof sha256!=='string'||!/^[a-f0-9]{64}$/.test(sha256))throw new V2Error('ASSET_HASH','Invalid evidence hash.');
+      const row=(await c.query(`SELECT document FROM ${SCHEMA}.evidence_verifications WHERE job=$1 AND hash=$2`,[id,sha256])).rows[0];
+      return row?validateEvidenceVerification(JSON.parse(row.document),job,sha256):undefined;
+    });
+  }
   async recordTelemetry(owner:string,id:string,event:Record<string,unknown>){return this.transaction(owner,true,async c=>{await this.assertJob(c,owner,id);const allow=['operation','durationMs','requestBytes','responseBytes','inputTokens','outputTokens','reasoningTokens','cachedTokens','model','effort','provider','measurementSource','cost','fallback','imageCalls','completion','eoVerdict'];const doc=JSON.stringify(safeJson(Object.fromEntries(Object.entries(event).filter(([key])=>allow.includes(key))),4096));await this.allocate(c,Buffer.byteLength(doc));await c.query(`INSERT INTO ${SCHEMA}.telemetry(job,event,created) VALUES($1,$2,$3)`,[id,doc,Date.now()]);});}
   async telemetry(owner:string,id:string):Promise<unknown[]>{return this.transaction(owner,false,async c=>{await this.assertJob(c,owner,id);return (await c.query(`SELECT event FROM ${SCHEMA}.telemetry WHERE job=$1 ORDER BY id`,[id])).rows.map(row=>JSON.parse(row.event));});}
   async pruneExpired():Promise<number>{return this.transaction(undefined,false,async c=>Number((await c.query(`SELECT ${SCHEMA}.prune_expired() AS count`)).rows[0].count));}

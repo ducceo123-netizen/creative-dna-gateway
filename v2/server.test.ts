@@ -15,7 +15,7 @@ import { CanonicalReadError } from './compiler.ts';
 function fixture(input:any){return {resolved:{brand:input.brand,branch:'onepage-system'},dynamic_job:{source_url:input.source_url,source_type:input.source_type},execution:[...OBSERVED_EXECUTION],assets:[{slot:'banner_desktop',size:'2560x960'}],hard_gates:{product_physical_truth:'HARD'},creative_quality_contract:{status:'COMPILED',errors:[],rules:[{id:'synthetic:1',instruction:'Synthetic transport fixture. Never use as production creative knowledge.',sources:[],scope:{brands:[input.brand]}}]},research_validation:{status:'AWAITING_RESEARCH'}};}
 async function setup(compileOverride?:(input:any)=>Promise<any>){
  const store=new SqliteStore(':memory:');let compilerCalls=0;
- const orchestrator=new OnepageOrchestrator({store,artifacts:{get:(o,j,h)=>store.getArtifact(o,j,h),put:(o,j,b,m)=>store.putArtifact(o,j,b,m)},compile:async input=>{compilerCalls++;return compileOverride?compileOverride(input):fixture(input);},baselineCommit:BASELINE_COMMIT});
+ const orchestrator=new OnepageOrchestrator({store,artifacts:{get:(o,j,h)=>store.getArtifact(o,j,h),getEvidenceVerification:(o,j,h)=>store.getEvidenceVerification(o,j,h),put:(o,j,b,m)=>store.putArtifact(o,j,b,m)},compile:async input=>{compilerCalls++;return compileOverride?compileOverride(input):fixture(input);},baselineCommit:BASELINE_COMMIT});
  const tokens={a:'uidv2_'+randomBytes(32).toString('base64url'),b:'uidv2_'+randomBytes(32).toString('base64url')};
  const verify=testTokenVerifier(Object.entries(tokens).map(([k,v])=>({tokenSha256:hash(v),owner:'tenant:'+k,subject:'user:'+k,role:'operator'})));
  const deps={orchestrator,store,verify,origin:'http://127.0.0.1'};
@@ -31,6 +31,53 @@ async function setup(compileOverride?:(input:any)=>Promise<any>){
  return {store,orchestrator,tokens,origin,rpc,close,calls:()=>compilerCalls};
 }
 function payload(result:any){return JSON.parse(result.packet.result.content[0].text);}
+test('old uploads before a plan retain only verified evidence metadata, with no synthetic download or QC',async()=>{
+ const f=await setup();try{
+  const job=f.store.create('tenant:a','source-no-retention','source-no-retention',{});
+  const bytes=await sharp(randomBytes(128*128*3),{raw:{width:128,height:128,channels:3}}).png().toBuffer();
+  const args={jobId:job.jobId,mime:'image/png',base64:bytes.toString('base64')};
+  const result=payload(await f.rpc('tools/call',{name:'onepage_upload_artifact',arguments:args}));
+  assert.equal(result.sha256,hash(bytes));assert.equal(result.retention,'verification-only');
+  assert.equal(result.imageBytesStoredByThisUpload,false);assert.equal(result.visualInspectionPerformed,false);
+  assert.equal(f.store.read('tenant:a',job.jobId).storageRevision,job.storageRevision);
+  assert.throws(()=>f.store.getArtifact('tenant:a',job.jobId,result.sha256),/not found/i);
+  const proof=f.store.getEvidenceVerification('tenant:a',job.jobId,result.sha256)!;
+  assert.equal(proof.sha256,hash(bytes));assert.equal(proof.byteLength,bytes.length);
+  assert(Buffer.byteLength(JSON.stringify(proof))<1000);
+  const retry=payload(await f.rpc('tools/call',{name:'onepage_upload_artifact',arguments:args}));
+  assert.equal(retry.sha256,result.sha256);assert.deepEqual(f.store.getEvidenceVerification('tenant:a',job.jobId,result.sha256),proof);
+  const read=await f.rpc('tools/call',{name:'onepage_read_artifact',arguments:{jobId:job.jobId,sha256:result.sha256}});
+  assert.equal(read.packet.result.isError,false);assert.equal(read.packet.result.content.length,1);
+  assert.equal(payload(read).imageBytesAvailable,false);assert.equal(payload(read).visualInspectionPerformed,false);
+  const raw=await fetch(f.origin+'/v2/jobs/'+job.jobId+'/artifacts/'+result.sha256,{headers:{Authorization:'Bearer '+f.tokens.a}});
+  assert.equal(raw.status,410);assert.equal((await raw.json()).error,'EVIDENCE_BYTES_NOT_RETAINED');
+  const denied=await f.rpc('tools/call',{name:'onepage_read_artifact',arguments:{jobId:job.jobId,sha256:result.sha256}},f.tokens.b);
+  assert.equal(denied.packet.result.isError,true);assert.equal(payload(denied).error.code,'NOT_FOUND');
+  // Exact source bytes can be explicitly provided later as an output; the
+  // existing metadata does not masquerade as those bytes or block the upload.
+  const output=payload(await f.rpc('tools/call',{name:'onepage_upload_artifact',arguments:{...args,purpose:'output'}}));
+  assert.equal(output.retention,'output');assert.deepEqual(f.store.getArtifact('tenant:a',job.jobId,result.sha256),bytes);
+ }finally{await f.close();}
+});
+
+test('raw uploads share the same evidence/output policy and reject invalid selectors without writes',async()=>{
+ const f=await setup();try{
+  const job=f.store.create('tenant:a','raw-retention','raw-retention',{});
+  const bytes=await sharp(randomBytes(64*64*3),{raw:{width:64,height:64,channels:3}}).png().toBuffer();
+  const path=f.origin+'/v2/jobs/'+job.jobId+'/artifacts';
+  const send=(suffix:string)=>fetch(path+suffix,{method:'POST',headers:{Authorization:'Bearer '+f.tokens.a,'Content-Type':'image/png'},body:bytes});
+  const bad=await send('?purpose=unknown');assert.equal(bad.status,400);
+  assert.equal(f.store.getEvidenceVerification('tenant:a',job.jobId,hash(bytes)),undefined);
+  const verified=await send('?purpose=evidence');assert.equal(verified.status,201);assert.equal((await verified.json()).retention,'verification-only');
+  assert.throws(()=>f.store.getArtifact('tenant:a',job.jobId,hash(bytes)),/not found/i);
+  // A planned task's unspecified uploads are generated files, preserving the
+  // existing cached-client route after planning.
+  f.store.update('tenant:a',job.jobId,job.storageRevision,j=>({...j,plan:{synthetic:true}}));
+  const stored=await send('');assert.equal(stored.status,201);assert.equal((await stored.json()).retention,'output');
+  assert.deepEqual(f.store.getArtifact('tenant:a',job.jobId,hash(bytes)),bytes);
+ }finally{await f.close();}
+});
+
 test('canonical dependency failure remains a recoverable tool error, never an admission-safe replay or partial job',async()=>{
  let blocked=true;
  const f=await setup(async input=>{if(blocked)throw new CanonicalReadError('CANONICAL_READ_HTTP_429',429,429,true,45_000,2);return fixture(input);});
@@ -112,7 +159,7 @@ test('artifact transport decodes actual bytes, enforces stored MIME and isolates
  const f=await setup();try{
   const job=f.store.create('tenant:a','upload-job','upload-job',{});
   const bytes=await sharp({create:{width:16,height:16,channels:3,background:'#aa8844'}}).png().toBuffer();
-  const upload=payload(await f.rpc('tools/call',{name:'onepage_upload_artifact',arguments:{jobId:job.jobId,mime:'image/png',base64:bytes.toString('base64')}}));
+  const upload=payload(await f.rpc('tools/call',{name:'onepage_upload_artifact',arguments:{jobId:job.jobId,purpose:'output',mime:'image/png',base64:bytes.toString('base64')}}));
   assert.equal(upload.sha256,hash(bytes));assert.equal(upload.mime,'image/png');
   const retrieved=await f.rpc('tools/call',{name:'onepage_read_artifact',arguments:{jobId:job.jobId,sha256:upload.sha256}});
   assert.equal(retrieved.packet.result.content[0].mimeType,'image/png');assert.deepEqual(Buffer.from(retrieved.packet.result.content[0].data,'base64'),bytes);
