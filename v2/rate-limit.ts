@@ -1,6 +1,6 @@
 import type { Principal } from './auth.ts';
 
-export type PublicLane = 'protocol' | 'context' | 'work' | 'artifact' | 'intake' | 'other';
+export type PublicLane = 'protocol' | 'context' | 'work' | 'artifact' | 'preview' | 'intake' | 'other';
 export type RequestClass = { lane: PublicLane; jobId?: string };
 export type RateDenial = { scope: string; retryAfterMs: number; retryAfterSeconds: number };
 const UUID = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i;
@@ -17,6 +17,8 @@ function validJob(value: unknown): string | undefined {
 /** Scheduling only: a claimed job ID is never an access credential. No client IP headers are trusted. */
 export function classifyPublicRequest(request: { method: string; path: string; body?: unknown }): RequestClass {
   const path = request.path.replace(/\/$/, '');
+  const preview=/^\/v2\/jobs\/([^/]+)\/previews\/[a-f0-9]{64}\/(?:review\.html|styles\.css|assets\/[a-f0-9]{64}\.webp)$/.exec(path);
+  if(request.method==='GET'&&preview){const jobId=validJob(preview[1]);if(jobId)return {lane:'preview',jobId};}
   const artifact = /^\/v2\/jobs\/([^/]+)\/artifacts(?:\/([a-f0-9]{64}))?$/.exec(path);
   if (artifact && ((request.method === 'POST' && !artifact[2]) || (request.method === 'GET' && artifact[2]))) {
     const jobId = validJob(artifact[1]);
@@ -63,7 +65,7 @@ export class RequestRateLimiter {
     this.maxBuckets = options.maxBuckets ?? 1000;
     this.jobLimit = options.jobLimit ?? 60;
     this.privateLimit = options.privateLimit ?? 120;
-    this.publicLimits = { protocol: 120, context: 240, work: 120, artifact: 120, intake: 30, other: 30, ...options.publicLimits };
+    this.publicLimits = { protocol: 120, context: 240, work: 120, artifact: 120, preview: 240, intake: 30, other: 30, ...options.publicLimits };
     for (const value of [this.windowMs, this.maxBuckets, this.jobLimit, this.privateLimit, ...Object.values(this.publicLimits)]) {
       if (!Number.isSafeInteger(value) || value < 1) throw new Error('RATE_LIMIT_CONFIG');
     }

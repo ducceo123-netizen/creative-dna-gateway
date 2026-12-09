@@ -7,6 +7,17 @@ const anonymous:Principal={owner:PUBLIC_TEST_OWNER,subject:PUBLIC_TEST_SUBJECT,r
 const principal=(owner='tenant:a',subject='subject:a'):Principal=>({owner,subject,role:'operator',auth:'test-token'});
 const jobA='00000000-0000-4000-8000-000000000001',jobB='00000000-0000-4000-8000-000000000002',jobC='00000000-0000-4000-8000-000000000003';
 const rpc=(name:string,args:Record<string,unknown>={})=>({method:'POST',path:'/api/mcp',body:{jsonrpc:'2.0',id:1,method:'tools/call',params:{name,arguments:args}}});
+test('preview files have a bounded independent lane so browser image requests cannot consume rules capacity',()=>{
+ const root=`/v2/jobs/${jobA}/previews/${'a'.repeat(64)}/`;
+ for(const file of ['review.html','styles.css',`assets/${'b'.repeat(64)}.webp`])assert.deepEqual(classifyPublicRequest({method:'GET',path:root+file}),{lane:'preview',jobId:jobA});
+ for(const file of ['index.html','preview-manifest.json','assets/unknown.webp','review.html/extra'])assert.deepEqual(classifyPublicRequest({method:'GET',path:root+file}),{lane:'other'});
+ assert.deepEqual(classifyPublicRequest({method:'POST',path:root+'review.html'}),{lane:'other'});
+ const limiter=new RequestRateLimiter({now:()=>0});
+ for(let i=0;i<60;i++)assert.equal(limiter.consume(anonymous,{lane:'preview',jobId:jobA}),null);
+ assert.ok(limiter.consume(anonymous,{lane:'preview',jobId:jobA}));
+ assert.equal(limiter.consume(anonymous,{lane:'context',jobId:jobA}),null);
+ assert.equal(limiter.consume(anonymous,{lane:'preview',jobId:jobB}),null);
+});
 function limited(value:ReturnType<RequestRateLimiter['consume']>){assert.ok(value);assert.equal(typeof value.scope,'string');assert.ok(value.scope.length>0);assert.ok(Number.isInteger(value.retryAfterMs)&&value.retryAfterMs>0);assert.equal(value.retryAfterSeconds,Math.ceil(value.retryAfterMs/1000));return value;}
 
 test('unrelated anonymous traffic and protocol handshakes do not spend canonical context capacity',()=>{
@@ -32,7 +43,7 @@ test('one exhausted public job cannot spend another job allowance; rotating jobs
 });
 
 test('default public per-lane and per-job bounds remain finite; private request allowance stays120',()=>{
- const limits={context:240,protocol:120,work:120,artifact:120,intake:30,other:30} as const;
+ const limits={context:240,protocol:120,work:120,artifact:120,preview:240,intake:30,other:30} as const;
  for(const [lane,count]of Object.entries(limits)){
   const limiter=new RequestRateLimiter({now:()=>0});
   for(let i=0;i<count;i++)assert.equal(limiter.consume(anonymous,{lane:lane as keyof typeof limits}),null);

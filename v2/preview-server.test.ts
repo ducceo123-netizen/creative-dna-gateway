@@ -1,0 +1,58 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { randomBytes } from 'node:crypto';
+import { chromium } from 'playwright';
+import { createV2App } from './server.ts';
+import { SqliteStore } from './store.ts';
+import { PUBLIC_TEST_OWNER, PUBLIC_TEST_SUBJECT, testTokenVerifier, type VerifyPrincipal } from './auth.ts';
+import { hash } from './core.ts';
+import { createSyntheticPreviewFixture } from './preview-test-fixture.ts';
+
+test('HTTP current preview opens with direct feedback and exact files, with no writes or weakened generic downloads', {timeout:90_000}, async()=>{
+ const store=new SqliteStore(':memory:');
+ const initial=store.create(PUBLIC_TEST_OWNER,'synthetic-preview-http','synthetic-preview-http',{});
+ const fixture=await createSyntheticPreviewFixture('gtk',initial);
+ const job=store.update(PUBLIC_TEST_OWNER,initial.jobId,initial.storageRevision,()=>fixture.job);
+ store.putArtifact(PUBLIC_TEST_OWNER,job.jobId,fixture.zip,'application/zip');
+ const otherToken='uidv2_'+randomBytes(32).toString('base64url');
+ const privateVerify=testTokenVerifier([{tokenSha256:hash(otherToken),owner:'other-owner',subject:'other-reviewer',role:'reviewer'}]);
+ const verify:VerifyPrincipal=async header=>header?privateVerify(header):{owner:PUBLIC_TEST_OWNER,subject:PUBLIC_TEST_SUBJECT,role:'reviewer',auth:'public-test'};
+ const deps:any={store,verify,publicTest:true,origin:'http://127.0.0.1',orchestrator:{}};
+ const server=createV2App(deps).listen(0,'127.0.0.1');await new Promise<void>(resolve=>server.once('listening',resolve));
+ deps.origin=`http://127.0.0.1:${(server.address() as any).port}`;
+ const root=`${deps.origin}/v2/jobs/${job.jobId}/previews/${job.render.inputHash}/`;
+ const before=store.read(PUBLIC_TEST_OWNER,job.jobId),browser=await chromium.launch({headless:true});
+ try{
+  const response=await fetch(root+'review.html');assert.equal(response.status,200);assert.match(response.headers.get('content-disposition')!,/^inline/);
+  assert.match(response.headers.get('content-security-policy')!,/sandbox allow-scripts/);assert.doesNotMatch(response.headers.get('content-security-policy')!,/allow-same-origin/);
+  const html=await response.text();assert.match(html,/onepage-review-runtime/);assert.match(html,/onepage_revision/);
+  const css=await fetch(root+'styles.css');assert.equal(css.status,200);assert.equal(await css.text(),job.render.css);
+  const assetHash=Object.values<any>(job.assets)[0].sha256;
+  const asset=await fetch(root+`assets/${assetHash}.webp`);assert.equal(asset.status,200);assert.equal(hash(Buffer.from(await asset.arrayBuffer())),assetHash);
+  assert.equal((await fetch(root+`assets/${'0'.repeat(64)}.webp`)).status,404);
+  assert.equal((await fetch(root+'preview-manifest.json')).status,404);
+  assert.equal((await fetch(root+'index.html')).status,404);
+  assert.equal((await fetch(root+'review.html?token=not-accepted')).status,400);
+  assert.equal((await fetch(root+'review.html',{headers:{Authorization:'Bearer '+otherToken}})).status,404);
+  assert.equal((await fetch(root+'review.html',{headers:{Authorization:'Bearer invalid'}})).status,401);
+  const download=await fetch(`${deps.origin}/v2/jobs/${job.jobId}/artifacts/${job.render.previewBundle.sha256}`);
+  assert.equal(download.status,200);assert.match(download.headers.get('content-disposition')!,/^attachment/);assert.equal(download.headers.get('content-security-policy'),"default-src 'none'; sandbox");await download.arrayBuffer();
+  const page=await browser.newPage({viewport:{width:1280,height:900}}),writes:string[]=[],failed:string[]=[];
+  page.on('request',r=>{if(r.method()!=='GET')writes.push(r.method()+' '+r.url());});
+  page.on('response',r=>{if(r.status()>=400&&!r.url().endsWith('/favicon.ico'))failed.push(r.status()+' '+r.url());});
+  await page.goto(root+'review.html',{waitUntil:'networkidle'});
+  await page.evaluate(async()=>{await document.fonts.ready;await Promise.all([...document.images].map(i=>i.decode()));});
+  assert.equal(await page.locator('img').evaluateAll(images=>images.filter((i:any)=>!i.naturalWidth).length),0);
+  await page.locator('img[data-asset-slot="detail_main"]').click();
+  await page.getByPlaceholder('Nhập góp ý cho nhóm đã chọn...').fill('Synthetic feedback only; improve contrast of this image.');
+  await page.getByRole('button',{name:'Thêm nhóm ↗',exact:true}).click();
+  const prompt=await page.locator('textarea[aria-label="Generated feedback prompt"]').inputValue();
+  assert.match(prompt,/uid-v2.direct-preview\/1/);assert.match(prompt,new RegExp(job.jobId));assert.match(prompt,/Synthetic feedback only/);
+  await page.setViewportSize({width:390,height:900});
+  await page.evaluate(async()=>{await Promise.all([...document.images].map(i=>i.decode()));});
+  assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth+1),true);
+  assert.deepEqual(failed,[]);assert.deepEqual(writes,[]);assert.deepEqual(store.read(PUBLIC_TEST_OWNER,job.jobId),before);
+  store.update(PUBLIC_TEST_OWNER,job.jobId,job.storageRevision,j=>({...j,render:undefined}));
+  assert.equal((await fetch(root+'review.html')).status,409);
+ }finally{await browser.close();await new Promise<void>((resolve,reject)=>server.close(e=>e?reject(e):resolve()));store.close();}
+});
