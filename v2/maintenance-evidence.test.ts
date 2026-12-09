@@ -7,7 +7,7 @@ import { createHash } from 'node:crypto';
 import { PGlite } from '@electric-sql/pglite';
 import sharp from 'sharp';
 import { migratePgStore, type PgClientLike, type PgPoolLike } from './postgres-store.ts';
-import { EVIDENCE_MAINTENANCE_TARGET as T, prepareEvidenceMaintenance, applyEvidenceMaintenance, readVerifiedEvidenceBackup, evidenceMaintenanceQuota, assertEvidenceMaintenanceSchema } from './maintenance-evidence.ts';
+import { EVIDENCE_MAINTENANCE_TARGET as T, MAINTENANCE_LIMITS, evidenceByteBatches, prepareEvidenceMaintenance, applyEvidenceMaintenance, readVerifiedEvidenceBackup, evidenceMaintenanceQuota, assertEvidenceMaintenanceSchema } from './maintenance-evidence.ts';
 import { createEvidenceVerification } from './evidence-verification.ts';
 import type { StoredJob } from './store.ts';
 
@@ -21,7 +21,7 @@ class LocalPool {
     return { query: async (sql, args) => { const r = args ? await this.db.query(sql, args) : (await this.db.exec(sql)).at(-1)!; return { rows: r.rows as Record<string, any>[], rowCount: r.affectedRows }; }, release: unlock };
   }
 }
-async function fixture() {
+async function fixture(width = 32, height = 32) {
   const directory = await realpath(await mkdtemp(join(tmpdir(), 'uid-evidence-maint-'))); await chmod(directory, 0o700);
   const db = new PGlite(), pool = new LocalPool(db); await migratePgStore(pool.pool()); const client = await pool.connect();
   await client.query('ALTER ROLE postgres BYPASSRLS');
@@ -35,8 +35,8 @@ async function fixture() {
   }
   const images: Buffer[] = [];
   for (let n = 1; n <= 3; n++) {
-    const pixels = Buffer.alloc(32 * 32 * 3); for (let i = 0; i < pixels.length; i++) pixels[i] = (i * (n * 3 + 11) + Math.floor(i / 41)) % 256;
-    const bytes = await sharp(pixels, { raw: { width: 32, height: 32, channels: 3 } }).png({ compressionLevel: 0 }).toBuffer(); images.push(bytes);
+    const pixels = Buffer.alloc(width * height * 3); for (let i = 0; i < pixels.length; i++) pixels[i] = (i * (n * 3 + 11) + Math.floor(i / 41)) % 256;
+    const bytes = await sharp(pixels, { raw: { width, height, channels: 3 } }).png({ compressionLevel: 0 }).toBuffer(); images.push(bytes);
     await client.query('INSERT INTO uid_brands_v2.artifacts VALUES($1,$2,$3,$4)', [T.jobId, hash(bytes), 'image/png', bytes]);
   }
   await client.query('INSERT INTO uid_brands_v2.artifacts VALUES($1,$2,$3,$4)', ['private-fixture', hash(images[0]), 'image/png', images[0]]);
@@ -148,5 +148,35 @@ test('queued concurrent conversions preserve exactly one conversion and a no-op 
     const results = await Promise.all([0, 1].map(async () => { const c = await f.pool.connect(); try { return await applyEvidenceMaintenance(c, backup, prepared.manifestHash); } finally { c.release(); } }));
     assert.deepEqual(results.map(r => r.affected).sort(), [0, 3]); assert.equal(results[0].quotaAfter.tracked, results[1].quotaAfter.tracked);
     await evidenceMaintenanceQuota(f.client);
+  } finally { await f.close(); }
+});
+
+test('byte groups preserve every item exactly once and bound oversize singletons', () => {
+  const mib = 1024 * 1024, rows = [3, 5, 1, 9, 7, 1, 32].map((n, id) => ({ byteLength: n * mib, id }));
+  const batches = evidenceByteBatches(rows); assert.deepEqual(batches.flat(), rows);
+  assert.deepEqual(batches.map(b => b.map(r => r.id)), [[0, 1], [2], [3], [4, 5], [6]]);
+  assert.ok(batches.every(b => b.length === 1 || b.reduce((n, r) => n + r.byteLength, 0) <= MAINTENANCE_LIMITS.hashBatchBytes));
+  assert.throws(() => evidenceByteBatches([{ byteLength: 32 * mib + 1 }]), /ARTIFACT_IDENTITY_INVALID/);
+  assert.throws(() => evidenceByteBatches(Array.from({ length: 151 }, () => ({ byteLength: 1 }))), /ARTIFACT_COUNT_BOUND/);
+});
+
+test('large image hashes use bounded selected lists; deletion uses exact PKs in one atomic transaction', async () => {
+  const f = await fixture(1500, 1000); try {
+    const backup = join(f.directory, 'backup'), prepared = await prepareEvidenceMaintenance(f.client, backup);
+    assert.ok(prepared.manifest.totalBytes > MAINTENANCE_LIMITS.hashBatchBytes);
+    const statements: { sql: string; args?: any[] }[] = [];
+    const recording = { query: async (sql: string, args?: any[]) => { statements.push({ sql, args }); return f.client.query(sql, args); } };
+    await applyEvidenceMaintenance(recording, backup, prepared.manifestHash);
+    const hashes = statements.filter(s => s.sql.startsWith('SELECT hash,mime,octet_length(bytes)') && s.sql.includes('sha256(bytes)'));
+    assert.equal(hashes.length, 3);
+    for (const s of hashes) { assert.match(s.sql, /hash=ANY\(\$2::text\[\]\)/); assert.equal(s.args?.[1].length, 1); }
+    const deletes = statements.filter(s => s.sql.startsWith('DELETE FROM uid_brands_v2.artifacts'));
+    assert.equal(deletes.length, 3); assert.ok(deletes.every(s => s.sql.includes('job=$1 AND hash=$2 AND mime=$3') && s.sql.includes("encode(sha256(bytes),'hex')=$2") && !s.sql.includes('USING')));
+    assert.equal(statements.filter(s => s.sql === 'BEGIN').length, 1); assert.equal(statements.filter(s => s.sql === 'COMMIT').length, 1);
+    assert.ok(statements.some(s => s.sql === "SET LOCAL statement_timeout='10000ms'"));
+    await evidenceMaintenanceQuota(f.client);
+    // Restoration final verification uses the same bounded hash lists.
+    statements.length = 0; await applyEvidenceMaintenance(recording, backup, prepared.manifestHash, 'restore');
+    assert.equal(statements.filter(s => s.sql.startsWith('SELECT hash,mime,octet_length(bytes)') && s.sql.includes('sha256(bytes)')).length, 3);
   } finally { await f.close(); }
 });

@@ -14,7 +14,7 @@ import { createEvidenceVerification, validateEvidenceVerification, sameEvidenceT
 export const EVIDENCE_MAINTENANCE_TARGET = Object.freeze({
   projectRef: 'muyyitsvkkjzjojetynr', owner: 'public-v2-sandbox', jobId: 'de68f47f-5dc7-4f07-a39b-ceb575c18d6a',
 });
-export const MAINTENANCE_LIMITS = Object.freeze({ rows: 150, totalBytes: 128 * 1024 * 1024, imageBytes: 32 * 1024 * 1024, manifestBytes: 1024 * 1024, transactionMs: 60_000 });
+export const MAINTENANCE_LIMITS = Object.freeze({ rows: 150, totalBytes: 128 * 1024 * 1024, imageBytes: 32 * 1024 * 1024, hashBatchBytes: 8 * 1024 * 1024, manifestBytes: 1024 * 1024, transactionMs: 60_000 });
 const T = EVIDENCE_MAINTENANCE_TARGET;
 const sha = (value: string | Uint8Array) => createHash('sha256').update(value).digest('hex');
 const fail = (code: string): never => { throw Object.assign(new Error(code), { code }); };
@@ -94,13 +94,32 @@ async function readTarget(client: Query, locked = false): Promise<JobRow> {
   if ((await client.query('SELECT 1 FROM uid_brands_v2.leases WHERE job=$1 AND expires>$2', [T.jobId, Date.now()])).rows.length) fail('TARGET_HAS_ACTIVE_LEASE');
   return { record, document: row.document, revision: integer(row.revision) };
 }
-async function inventory(client: Query) {
-  const rows = (await client.query(`SELECT hash,mime,octet_length(bytes) size,encode(sha256(bytes),'hex') actual FROM uid_brands_v2.artifacts
+/** Bound each hash query by bytes. A single large image is permitted only up to
+ * the existing32MiB image limit and remains subject to the unchanged10s timeout. */
+export function evidenceByteBatches<T extends { byteLength: number }>(rows: readonly T[]): T[][] {
+  if (rows.length > MAINTENANCE_LIMITS.rows) fail('ARTIFACT_COUNT_BOUND');
+  const batches: T[][] = []; let batch: T[] = [], size = 0;
+  for (const row of rows) {
+    if (!Number.isSafeInteger(row.byteLength) || row.byteLength < 1 || row.byteLength > MAINTENANCE_LIMITS.imageBytes) fail('ARTIFACT_IDENTITY_INVALID');
+    if (batch.length && size + row.byteLength > MAINTENANCE_LIMITS.hashBatchBytes) { batches.push(batch); batch = []; size = 0; }
+    batch.push(row); size += row.byteLength;
+  }
+  if (batch.length) batches.push(batch); return batches;
+}
+async function inventory(client: Query, allowEmpty = false) {
+  // Reading TOAST lengths is cheap; do not hash all127MiB in one statement.
+  const rows = (await client.query(`SELECT hash,mime,octet_length(bytes) size FROM uid_brands_v2.artifacts
     WHERE job=$1 ORDER BY hash LIMIT $2`, [T.jobId, MAINTENANCE_LIMITS.rows + 1])).rows;
-  if (!rows.length || rows.length > MAINTENANCE_LIMITS.rows) fail('ARTIFACT_COUNT_BOUND');
+  if ((!allowEmpty && !rows.length) || rows.length > MAINTENANCE_LIMITS.rows) fail('ARTIFACT_COUNT_BOUND');
   let total = 0;
-  for (const row of rows) { const n = integer(row.size); if (!hex.test(row.hash) || row.hash !== row.actual || !['image/png', 'image/jpeg', 'image/webp'].includes(row.mime) || !n || n > MAINTENANCE_LIMITS.imageBytes) fail('ARTIFACT_IDENTITY_INVALID'); total += n; }
-  if (total > MAINTENANCE_LIMITS.totalBytes) fail('ARTIFACT_TOTAL_BOUND'); return rows;
+  for (const row of rows) { const n = integer(row.size); if (!hex.test(row.hash) || !['image/png', 'image/jpeg', 'image/webp'].includes(row.mime) || !n || n > MAINTENANCE_LIMITS.imageBytes) fail('ARTIFACT_IDENTITY_INVALID'); total += n; }
+  if (total > MAINTENANCE_LIMITS.totalBytes) fail('ARTIFACT_TOTAL_BOUND');
+  for (const batch of evidenceByteBatches(rows.map(row => ({ hash: row.hash as string, mime: row.mime as string, byteLength: integer(row.size) })))) {
+    const checked = (await client.query("SELECT hash,mime,octet_length(bytes) size,encode(sha256(bytes),'hex') actual FROM uid_brands_v2.artifacts WHERE job=$1 AND hash=ANY($2::text[]) ORDER BY hash", [T.jobId, batch.map(row => row.hash)])).rows;
+    if (checked.length !== batch.length) fail('ARTIFACT_INVENTORY_CHANGED');
+    for (const row of checked) { const original = batch.find(r => r.hash === row.hash); if (!original || original.mime !== row.mime || original.byteLength !== integer(row.size) || row.hash !== row.actual) fail('ARTIFACT_IDENTITY_INVALID'); }
+  }
+  return rows.map(row => ({ hash: row.hash as string, mime: row.mime as string, size: integer(row.size), actual: row.hash as string }));
 }
 function checkOriginalJob(job: JobRow, plan: EvidenceMaintenanceManifest) {
   if (job.revision !== plan.revision || sha(job.document) !== plan.jobDocumentHash || job.record.expiresAt !== plan.expiresAt || job.record.createdAt !== plan.createdAt) fail('TARGET_CHANGED_SINCE_BACKUP');
@@ -178,8 +197,7 @@ export async function applyEvidenceMaintenance(rawClient: Query, directory: stri
     await assertEvidenceMaintenanceSchema(client); const job = await readTarget(client, true); checkOriginalJob(job, plan);
     const quotaBefore = await evidenceMaintenanceQuota(client), protectedBefore = await protectedDigest(client);
     const selectedHashes = plan.entries.map(e => e.sha256);
-    const raw = (await client.query("SELECT hash,mime,octet_length(bytes) size,encode(sha256(bytes),'hex') actual FROM uid_brands_v2.artifacts WHERE job=$1 ORDER BY hash LIMIT $2", [T.jobId, MAINTENANCE_LIMITS.rows + 1])).rows;
-    if (raw.length > MAINTENANCE_LIMITS.rows) fail('TARGET_ARTIFACT_INVENTORY_CHANGED');
+    const raw = await inventory(client, true);
     const proofs = (await client.query('SELECT hash,document FROM uid_brands_v2.evidence_verifications WHERE job=$1 AND hash=ANY($2::text[]) ORDER BY hash', [T.jobId, selectedHashes])).rows;
     const rawMap = new Map(raw.map(r => [r.hash, r])), proofMap = new Map(proofs.map(r => [r.hash, r.document]));
     const selected = new Set(plan.entries.map(e => e.sha256));
@@ -207,13 +225,17 @@ export async function applyEvidenceMaintenance(rawClient: Query, directory: stri
     if (insertProofs.length) { const inserted = await client.query(`INSERT INTO uid_brands_v2.evidence_verifications(job,hash,document)
       SELECT $1,x.hash,x.document FROM jsonb_to_recordset($2::jsonb) AS x(hash text,document text) RETURNING hash`, [T.jobId, JSON.stringify(insertProofs)]);
       if (inserted.rows.length !== insertProofs.length) fail('PROOF_INSERT_FAILED'); }
-    if (deleteBlobs.length) { const removed = await client.query(`DELETE FROM uid_brands_v2.artifacts a USING jsonb_to_recordset($2::jsonb) AS x(hash text,mime text,size integer)
-      WHERE a.job=$1 AND a.hash=x.hash AND a.mime=x.mime AND octet_length(a.bytes)=x.size AND encode(sha256(a.bytes),'hex')=x.hash RETURNING a.hash`, [T.jobId, JSON.stringify(deleteBlobs)]);
-      if (removed.rows.length !== deleteBlobs.length) fail('ARTIFACT_DELETE_CAS_FAILED'); }
+    // Direct composite-primary-key statements avoid re-hashing the whole target
+    // in a bulk join. Every delete still verifies actual bytes and exact metadata.
+    // All statements remain inside this single quota-locked transaction.
+    for (const blob of deleteBlobs) {
+      const removed = await client.query("DELETE FROM uid_brands_v2.artifacts WHERE job=$1 AND hash=$2 AND mime=$3 AND octet_length(bytes)=$4 AND encode(sha256(bytes),'hex')=$2 RETURNING hash", [T.jobId, blob.hash, blob.mime, blob.size]);
+      if (removed.rows.length !== 1) fail('ARTIFACT_DELETE_CAS_FAILED');
+    }
     const expectedQuota = quotaBefore.tracked + delta;
     if (expectedQuota < 0 || expectedQuota > MAINTENANCE_LIMITS.totalBytes) fail('RESTORE_CAPACITY_REQUIRED');
     if (delta) { const r = await client.query('UPDATE uid_brands_v2.store_usage SET bytes=$1 WHERE singleton AND bytes=$2 RETURNING bytes', [expectedQuota, quotaBefore.tracked]); if (r.rows.length !== 1) fail('QUOTA_CAS_FAILED'); }
-    const finalRaw = (await client.query("SELECT hash,mime,octet_length(bytes) size,encode(sha256(bytes),'hex') actual FROM uid_brands_v2.artifacts WHERE job=$1 ORDER BY hash LIMIT $2", [T.jobId, MAINTENANCE_LIMITS.rows + 1])).rows;
+    const finalRaw = await inventory(client, true);
     const finalProofs = new Map((await client.query('SELECT hash,document FROM uid_brands_v2.evidence_verifications WHERE job=$1 AND hash=ANY($2::text[])', [T.jobId, selectedHashes])).rows.map(r => [r.hash, r.document]));
     if (mode === 'convert' ? finalRaw.length !== 0 : finalRaw.length !== plan.entries.length) fail('FINAL_ARTIFACT_COUNT_MISMATCH');
     for (const e of plan.entries) {
