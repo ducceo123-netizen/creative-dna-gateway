@@ -12,6 +12,7 @@ import {evaluateOnepageProductTypeScope,PRODUCT_TYPE_SCOPE_DESCRIPTION,PRODUCT_T
 import { evaluateOnepagePhysicalQc, ONEPAGE_PHYSICAL_QC_INPUT_SCHEMA, ONEPAGE_PHYSICAL_QC_DESCRIPTION, ONEPAGE_PHYSICAL_DEFECTS } from "./supabase/functions/_shared/onepage-physical-qc.ts";
 import { evaluateOnepageCreativeQc, ONEPAGE_CREATIVE_QC_INPUT_SCHEMA, ONEPAGE_CREATIVE_QC_DESCRIPTION, EO_ICON_DEFECTS } from "./supabase/functions/_shared/onepage-creative-qc.ts";
 import { evaluateOnepageBannerQc, ONEPAGE_BANNER_QC_DESCRIPTION, ONEPAGE_BANNER_QC_INPUT_SCHEMA, ONEPAGE_BANNER_QC_FLAGS } from "./supabase/functions/_shared/onepage-banner-qc.ts";
+import { V1_BANNER_GUIDANCE, v1BannerReview } from "./uid-onepage-banner-review.ts";
 import {isRetiredLdpDemo} from './uid-ldp-retired-demos.ts';
 import {registerHostedReviews} from './uid-hosted-review.ts';
 import { attachHomeIconContract } from "./supabase/functions/_shared/home-icon.ts";
@@ -960,7 +961,7 @@ export function createMcpServer(requestAuthorization?: string | null, options: {
     inputSchema: { brand:z.enum(["PawfectHouse","GiftSoul","SoulPrise"]) },
   }), async ({brand})=>{
     const result=getOnepagePortableQualityPack(brand);
-    return withUidProgress({content:[{type:"text",text:JSON.stringify(result)}],structuredContent:result},"template");
+    return withUidProgress({content:[{type:"text",text:JSON.stringify(result)}, ...(options.onepageV2 ? [] : [V1_BANNER_GUIDANCE])],structuredContent:result},"template");
   });
 
   server.registerTool("get_onepage_ui_template", uidProgressTool("get_onepage_ui_template", {
@@ -999,7 +1000,8 @@ export function createMcpServer(requestAuthorization?: string | null, options: {
       }).strict()).length(2),
     },
   }), async (input) => {
-    const gate = evaluateOnepageBannerQc(input);
+    const report = evaluateOnepageBannerQc(input);
+    const gate = options.onepageV2 ? report : v1BannerReview(report, input.inspections);
     return withUidProgress({
       content: [{ type: "text", text: JSON.stringify(gate) }],
       structuredContent: gate,
@@ -1223,12 +1225,14 @@ export function createMcpServer(requestAuthorization?: string | null, options: {
       try {
         const upstream = await resolveCreativeDna(brand, branch,{source_url,source_type,research});
         const text = typeof upstream.data === "string" ? upstream.data : JSON.stringify(upstream.data);
+        const onepage = upstream.data?.branch?.slug === "onepage-system" || upstream.data?.resolved?.branch === "onepage-system";
         return withUidProgress({
           content: [
             {
               type: "text",
               text,
             },
+            ...(!options.onepageV2 && upstream.ok && onepage ? [V1_BANNER_GUIDANCE] : []),
           ],
           isError: !upstream.ok,
         }, "research");
@@ -1251,7 +1255,15 @@ export function createMcpServer(requestAuthorization?: string | null, options: {
   server.registerTool("compile_onepage_job",uidProgressTool("compile_onepage_job", {
     title:"Compile Onepage Job",description:options.onepageV2 ? LEGACY_ONEPAGE_BOOTSTRAP_DESCRIPTION : COMPILE_ONEPAGE_DESC,
     inputSchema:{brand:z.string().trim().min(1).max(100),source_url:z.string().trim().max(2000).optional(),source_type:z.enum(["auto","product","collection"]).optional(),theme:z.string().trim().max(120).optional(),product_line:z.string().trim().max(160).optional(),research:z.unknown().optional().describe(RESEARCH_INPUT_SCHEMA.description)},annotations:READ_ONLY_TOOL_ANNOTATIONS
-  }),async({brand,source_url,source_type,theme,research,product_line})=>{if(options.onepageV2)return legacyOnepageBootstrap({brand,source_url,source_type,theme,research,product_line});try{const u=await compileOnepageJob(brand,source_url,source_type,theme,research,product_line,requestAuthorization);return withUidProgress({content:[{type:"text",text:JSON.stringify(u.data)}],isError:!u.ok}, "research")}catch(err:any){return withUidProgress({content:[{type:"text",text:JSON.stringify({error:sanitizePublicError(err,"Unable to compile Onepage job")})}],isError:true}, "research")}});
+  }),async({brand,source_url,source_type,theme,research,product_line})=>{
+    if(options.onepageV2)return legacyOnepageBootstrap({brand,source_url,source_type,theme,research,product_line});
+    try {
+      const u=await compileOnepageJob(brand,source_url,source_type,theme,research,product_line,requestAuthorization);
+      return withUidProgress({content:[{type:"text",text:JSON.stringify(u.data)}, ...(u.ok ? [V1_BANNER_GUIDANCE] : [])],isError:!u.ok}, "research");
+    } catch(err:any) {
+      return withUidProgress({content:[{type:"text",text:JSON.stringify({error:sanitizePublicError(err,"Unable to compile Onepage job")})}],isError:true}, "research");
+    }
+  });
 
   // Global image-quality lane, independent of brand DNA and usable by all UID visual tasks.
   server.registerTool("get_human_realism_references",uidProgressTool("get_human_realism_references",{

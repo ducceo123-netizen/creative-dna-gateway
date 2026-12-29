@@ -8,6 +8,9 @@ import { join } from 'node:path';
 import { createServer, request as httpRequest } from 'node:http';
 import { PROTOCOL_VERSION_META_KEY, CLIENT_INFO_META_KEY, CLIENT_CAPABILITIES_META_KEY } from '@modelcontextprotocol/server';
 import { V2_MCP_CONTRACT, primaryUsesV2 } from '../mcp-v2-facade.ts';
+import { ONEPAGE_BANNER_QC_FLAGS } from '../supabase/functions/_shared/onepage-banner-qc.ts';
+import { sourceHashes } from '../supabase/functions/_shared/creative-quality.ts';
+import { V1_BANNER_GUIDANCE } from '../uid-onepage-banner-review.ts';
 
 // Exercise the same bundled CJS runtime deployed on V1. Its existing source
 // cannot be imported directly as ESM due to an unrelated legacy TDZ declaration.
@@ -32,6 +35,79 @@ async function setup(forward?: (request:Request)=>Promise<Response>,onepageV2=tr
   };
   return {origin,rpc,close:()=>new Promise<void>((resolve,reject)=>http.close(error=>error?reject(error):resolve()))};
 }
+
+test('V1 fixed plugin receives banner direction outside the compiler packet, only for Onepage',async()=>{
+  const f=await setup(undefined,false), originalFetch=globalThis.fetch;
+  const brand='soulprise', branch='onepage-system';
+  const resolver={brand:{slug:brand},branch:{slug:branch},brand_dna:{slug:'soulprise-dna',version:'test',content_md:'Synthetic Onepage brand fixture.',metadata:{}}};
+  const compiled={resolved:{brand,branch},creative_quality_contract:{source_hashes:await sourceHashes(resolver),rules:[]}};
+  globalThis.fetch=async(input,init)=>{
+    if(String(input).startsWith(f.origin+'/'))return originalFetch(input,init);
+    const request=JSON.parse(String(init?.body));
+    return Response.json(request.action==='resolve'?{...resolver,branch:{slug:request.branch}}:compiled);
+  };
+  try{
+    const call=async(name:string,args:object)=>(await f.rpc('tools/call',{name,arguments:args})).packet.result;
+    const job=await call('compile_onepage_job',{brand});
+    assert.equal(job.isError,false);
+    assert.deepEqual(JSON.parse(job.content[0].text).resolved,{brand,branch});
+    assert.ok(!job.content[0].text.includes(V1_BANNER_GUIDANCE.text));
+    assert.deepEqual(job.content[1],V1_BANNER_GUIDANCE);
+    assert.match(job.content[1].text,/Never shrink title/);
+    assert.deepEqual((await call('get_onepage_quality_playbook',{brand:'SoulPrise'})).content[1],V1_BANNER_GUIDANCE);
+    assert.deepEqual((await call('resolve_creative_dna',{brand,branch})).content[1],V1_BANNER_GUIDANCE);
+    const other=await call('resolve_creative_dna',{brand,branch:'home-hero'});
+    assert.equal(other.isError,false);
+    assert.ok(!JSON.stringify(other).includes(V1_BANNER_GUIDANCE.text));
+  }finally{globalThis.fetch=originalFetch;await f.close();}
+});
+
+test('V1 distinguishes a balanced banner, incomplete evidence and actual viewport defects',async()=>{
+  const f=await setup(undefined,false);
+  const note='Synthetic report for testing only. No actual creative assets inspected.';
+  const inspections=['desktop','mobile'].map((viewport,i)=>({
+    viewport,asset_id:'test-'+viewport,sha256:'sha256:'+String(i).repeat(64),
+    generation_mode:'single_pass_integrated_final_banner',typography_in_final_image:true,
+    contrast_treatment:'localized_feathered_soft_blur',scene_story_id:'travel',content_version:'test-v1',
+    approved_title:'Personalized Luggage Tag',title_text_verified:true,method:'full_resolution_image_view',
+    evidence_note:note, findings:Object.fromEntries(ONEPAGE_BANNER_QC_FLAGS.map(k=>[k,false])),
+    mobile_balance:i?{headline_is_primary:true,scene_and_product_support_copy:true,negative_space_balanced:true,
+      visual_hierarchy_preserved:true,recomposed_not_downscaled:true,inspection_note:note}:undefined,
+  }));
+  const check=async(rows:typeof inspections)=>{
+    const {packet}=await f.rpc('tools/call',{name:'evaluate_onepage_banner_qc',arguments:{task_id:'test',content_version:'test-v1',inspections:rows}});
+    const gate=packet.result.structuredContent;
+    assert.deepEqual(JSON.parse(packet.result.content[0].text),gate);
+    assert.equal(packet.result.isError,gate.status==='BLOCKED');
+    assert.equal(gate.can_release,false);
+    assert.equal(gate.pixel_inspected_by_server,false);
+    return gate;
+  };
+  try{
+    const clear=await check(inspections);
+    assert.equal(clear.status,'REPORTED_CLEAR_REQUIRES_INDEPENDENT_VISUAL_QA');
+    assert.deepEqual(clear.repair_viewports,[]);
+    assert.deepEqual(clear.reviewed_assets.map((x:any)=>x.sha256),inspections.map(x=>x.sha256));
+    assert.match(clear.next_action,/keep these exact reviewed assets/);
+    const [desktop,mobile]=inspections;
+    const missing=await check([desktop,{...mobile,mobile_balance:undefined}]);
+    assert.equal(missing.status,'BLOCKED');
+    assert.deepEqual(missing.repair_viewports,[]);
+    assert.doesNotMatch(missing.next_action,/recompose/i);
+    const weak={...mobile,mobile_balance:{...mobile.mobile_balance!,headline_is_primary:false}};
+    assert.deepEqual((await check([desktop,weak])).repair_viewports,['mobile']);
+    const defect={...desktop,findings:{...desktop.findings,text_collides_with_person_or_product:true,unreadable_typography:true}};
+    const repair=await check([defect,mobile]);
+    assert.equal(repair.status,'BLOCKED');
+    assert.deepEqual(repair.repair_viewports,['desktop']);
+    assert.match(repair.next_action,/identical native and mapped sizes/);
+    assert.match(repair.next_action,/tie or regression/);
+    assert.deepEqual((await check([defect,weak])).repair_viewports,['desktop','mobile']);
+    const stale=await check([defect,{...mobile,content_version:'old'}]);
+    assert.equal(stale.status,'BLOCKED');
+    assert.deepEqual(stale.repair_viewports,[]);
+  }finally{await f.close();}
+});
 
 test('pinned V2 discovery advertises17 tools and rollback selection fails closed for invalid values',()=>{
   assert.equal(V2_MCP_CONTRACT.tools.length,17);
