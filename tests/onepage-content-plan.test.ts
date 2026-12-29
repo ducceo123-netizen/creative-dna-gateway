@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { attachResearch, evaluateResearch, RESEARCH_VERSION } from '../supabase/functions/_shared/product-research.ts';
 import { ONEPAGE_CONTENT_PLAN_VERSION, evaluateOnepageContentPlan } from '../supabase/functions/_shared/onepage-content-plan.ts';
+import { v1OnepageCopy } from '../uid-onepage-line-copy.ts';
 
 // Synthetic structural fixtures only, never production inspection/approval receipts.
 function fixture(collection = false): any {
@@ -22,6 +23,94 @@ function fixture(collection = false): any {
 }
 const context = (r: any) => ({ research: r, source_url: r.scope.source_url, require_pdp_coverage: true });
 const check = (r: any) => evaluateOnepageContentPlan(r, evaluateResearch(context(r)));
+
+function lineFixture() {
+  const r=fixture(true);
+  const plan=r.analysis.content_plan;
+  plan.ui_copy=Object.fromEntries(Array.from({length:13},(_,i)=>String(i+1).padStart(2,'0'))
+    .flatMap(n=>[[`title_${n}`,'Everyday use'],[`description_${n}`,'Verified shared benefit.']]));
+  r.claims.push({...r.claims[0],id:'cover',text:'A trio of guitars on the cover.',scope:'sku',
+    product_ids:['a'],source_ids:['a'],evidence_items:[{source_id:'a',item_id:'detail'}]});
+  return r;
+}
+
+const lineReview=(r:any, brief: {theme?:string, product_line?:string} = {}): any =>
+  v1OnepageCopy(attachResearch({},context(r)),{...context(r),...brief});
+
+test('V1 checks support against contrasting designs, including the notebook and socks examples',()=>{
+  for(const [line,shown,other,narrow,broad] of [
+    ['Leather Notebook','Recipe book for Mom','Travel notebook','For the recipes you still call Mom about.','A place for the thoughts you want to keep.'],
+    ['Embroidered Fuzzy Socks','Embroidered dog face','Embroidered initials','Their little face, stitched just for you.','A personal touch for cozy days at home.'],
+  ]){
+    const r=lineFixture(), b=r.analysis.content_plan.banner;
+    b.product_keyword=b.desktop_title=b.mobile_title=line;
+    r.scope.products[0].title=shown;
+    r.scope.products[1].title=other;
+    b.desktop_support=narrow;
+    const review=lineReview(r,{product_line:line});
+    assert.deepEqual(review.line_copy_review.check_across_designs,['desktop_support']);
+    assert.equal(review.content_plan_assessment.status,'READY_FOR_HOST_REVIEW','a cue requires a meaning check, never automatic failure');
+    assert.equal(lineReview(r,{product_line:line,theme:shown}).line_copy_review.check_across_designs,undefined,'an explicit theme is respected');
+    b.desktop_support=broad;
+    assert.equal(lineReview(r,{product_line:line}).line_copy_review.check_across_designs,undefined);
+    assert.equal(b.mobile_support,'');
+  }
+});
+
+test('V1 blocks SKU evidence on the hero, benefits, occasion cards and GTK without changing canonical readiness',()=>{
+  const r=lineFixture(), plan=r.analysis.content_plan;
+  plan.banner.desktop_support='For every song you write.';
+  plan.ui_copy.description_02='Space for lyrics.';
+  plan.ui_copy.title_09='Music lessons';
+  plan.ui_copy.description_12=r.claims[3].text;
+  plan.details.items[0].claim_ids=['cover'];
+  plan.ui_copy.description_04=r.claims[3].text;
+  r.analysis.copy_claim_ids={desktop_support:['cover'],description_02:['cover'],title_09:['cover'],description_04:['cover']};
+  const original=attachResearch({},context(r)), before=JSON.stringify(original);
+  const v1:any=v1OnepageCopy(original,context(r));
+  assert.equal(original.content_plan_assessment?.status,'READY_FOR_HOST_REVIEW');
+  assert.equal(v1.content_plan_assessment.status,'NEEDS_REVISION');
+  assert.equal(v1.readiness.content_authoring,'REQUIRES_VALID_CONTENT_PLAN');
+  assert.deepEqual(v1.line_copy_review.revise_slots,['desktop_support','description_02','title_09','description_12']);
+  assert.deepEqual(v1.line_copy_review.check_across_designs,['description_04','description_12']);
+  assert.equal(JSON.stringify(original),before);
+  assert.equal(plan.banner.desktop_support,'For every song you write.');
+});
+
+test('V1 accepts shared claims, checks FAQ qualifications and keeps limited facts out of the hero',()=>{
+  const r=lineFixture(), p=r.analysis.content_plan;
+  p.post_story.mode='faq';
+  p.ui_copy.faq_heading='FAQs';
+  for(let i=1;i<=3;i++){
+    delete p.ui_copy['title_'+(10+i)];
+    delete p.ui_copy['description_'+(10+i)];
+    p.ui_copy['faq_question_0'+i]='Buyer question '+i;
+    p.ui_copy['faq_answer_0'+i]='Supported answer '+i;
+  }
+  r.claims[3]={...r.claims[3],scope:'shared_subset',qualified:true,qualification:'On select designs'};
+  p.collection.shared_claim_ids.push('cover');
+  r.analysis.copy_claim_ids={desktop_support:['cover'],faq_answer_01:['cover']};
+  assert.deepEqual(lineReview(r).line_copy_review.revise_slots,['desktop_support','faq_answer_01']);
+  p.ui_copy.faq_answer_01='On select designs, the cover features three guitars.';
+  r.analysis.copy_claim_ids.desktop_support=['material'];
+  assert.equal(lineReview(r).content_plan_assessment.status,'READY_FOR_HOST_REVIEW');
+});
+
+test('V1 keeps exact PDP, no-research, filtered collections and policy blocks distinct',()=>{
+  const single=fixture(), data=attachResearch({},context(single));
+  assert.equal(v1OnepageCopy(data,context(single)),data);
+  const named:any=v1OnepageCopy({},{product_line:'Leather Journal'});
+  assert.match(named.line_copy_review.instruction,/desktop pretext/);
+  assert.equal(named.readiness,undefined);
+  const r=lineFixture();
+  r.scope.products.forEach((p:any)=>{p.title='Guitar journal'});
+  r.analysis.content_plan.banner.desktop_support='For guitar lovers.';
+  assert.equal(lineReview(r).line_copy_review.check_across_designs,undefined);
+  const blocked=attachResearch({quality_execution_guard:{status:'BLOCKED'}},context(r));
+  const result:any=v1OnepageCopy(blocked,context(r));
+  assert.equal(result.readiness.content_authoring,'BLOCKED');
+  assert.equal(result.content_plan_assessment.status,'BLOCKED_BY_EXISTING_POLICY');
+});
 
 test('valid GTK and FAQ decisions retain research, approval and canonical gates', () => {
   for (const collection of [false, true]) for (const mode of ['gtk', 'faq']) {

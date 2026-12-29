@@ -1,4 +1,5 @@
 import type { BannerInspection, evaluateOnepageBannerQc } from "./supabase/functions/_shared/onepage-banner-qc.ts";
+import { LINE_COPY_CHECK } from "./uid-onepage-line-copy.ts";
 
 // V1 MCP advice stays outside the canonical compiler packet consumed by V2.
 export const V1_BANNER_GUIDANCE = {
@@ -13,7 +14,7 @@ type Inspection = Pick<BannerInspection, "viewport" | "mobile_balance">;
 export function v1BannerReview(gate: Gate, inspections: Inspection[]) {
   if (gate.status !== "BLOCKED") {
     return { ...gate, repair_viewports: [],
-      next_action: gate.next_action + " If balanced and correct, keep these exact reviewed assets. Skip aesthetic retries and continue the existing workflow." };
+      next_action: gate.next_action + " " + LINE_COPY_CHECK + " If balanced and correct, keep these exact reviewed assets. Skip aesthetic retries and continue the existing workflow." };
   }
 
   const repairs = new Set<Inspection["viewport"]>();

@@ -11,6 +11,7 @@ import { V2_MCP_CONTRACT, primaryUsesV2 } from '../mcp-v2-facade.ts';
 import { ONEPAGE_BANNER_QC_FLAGS } from '../supabase/functions/_shared/onepage-banner-qc.ts';
 import { sourceHashes } from '../supabase/functions/_shared/creative-quality.ts';
 import { V1_BANNER_GUIDANCE } from '../uid-onepage-banner-review.ts';
+import { LINE_COPY_CHECK, LINE_COPY_GUIDANCE } from '../uid-onepage-line-copy.ts';
 
 // Exercise the same bundled CJS runtime deployed on V1. Its existing source
 // cannot be imported directly as ESM due to an unrelated legacy TDZ declaration.
@@ -53,12 +54,22 @@ test('V1 fixed plugin receives banner direction outside the compiler packet, onl
     assert.deepEqual(JSON.parse(job.content[0].text).resolved,{brand,branch});
     assert.ok(!job.content[0].text.includes(V1_BANNER_GUIDANCE.text));
     assert.deepEqual(job.content[1],V1_BANNER_GUIDANCE);
+    assert.deepEqual(job.content[2],LINE_COPY_GUIDANCE);
+    const collection=await call('compile_onepage_job',{brand,source_type:'collection'});
+    assert.equal(JSON.parse(collection.content[0].text).line_copy_review.instruction,LINE_COPY_GUIDANCE.text);
+    assert.equal(collection.content.filter((x:any)=>x.text.includes(LINE_COPY_CHECK)).length,1);
+    const scope=await call('evaluate_onepage_product_type_scope',{brand,requested_product_type:'Journal',
+      scan_complete:true,has_more_pages:false,products:[{id:'1',title:'Travel',product_type:'Journal',url:'https://store.example/products/travel'}]});
+    assert.deepEqual(scope.content[1],LINE_COPY_GUIDANCE);
+    const template=await call('get_onepage_ui_template',{});
+    assert.equal(template.content[1].text,LINE_COPY_CHECK);
     assert.match(job.content[1].text,/Never shrink title/);
     assert.deepEqual((await call('get_onepage_quality_playbook',{brand:'SoulPrise'})).content[1],V1_BANNER_GUIDANCE);
     assert.deepEqual((await call('resolve_creative_dna',{brand,branch})).content[1],V1_BANNER_GUIDANCE);
     const other=await call('resolve_creative_dna',{brand,branch:'home-hero'});
     assert.equal(other.isError,false);
     assert.ok(!JSON.stringify(other).includes(V1_BANNER_GUIDANCE.text));
+    assert.ok(!JSON.stringify(other).includes(LINE_COPY_CHECK));
   }finally{globalThis.fetch=originalFetch;await f.close();}
 });
 
@@ -89,6 +100,7 @@ test('V1 distinguishes a balanced banner, incomplete evidence and actual viewpor
     assert.deepEqual(clear.repair_viewports,[]);
     assert.deepEqual(clear.reviewed_assets.map((x:any)=>x.sha256),inspections.map(x=>x.sha256));
     assert.match(clear.next_action,/keep these exact reviewed assets/);
+    assert.ok(clear.next_action.includes(LINE_COPY_CHECK));
     const [desktop,mobile]=inspections;
     const missing=await check([desktop,{...mobile,mobile_balance:undefined}]);
     assert.equal(missing.status,'BLOCKED');
@@ -144,12 +156,15 @@ test('combined discovery preserves all25 V1 capabilities and advertises17 V2 too
     assert.doesNotMatch(init.packet.result.instructions,/For Onepage execution, prefer compile_onepage_job first|Before Onepage packaging, refresh compile_onepage_job/);
     assert.match(old.packet.result.instructions,/For Onepage execution, prefer compile_onepage_job first/);
     assert.match(old.packet.result.instructions,/Before Onepage packaging, refresh compile_onepage_job/);
+    assert.ok(old.packet.result.instructions.includes(LINE_COPY_CHECK));
+    assert.ok(!init.packet.result.instructions.includes(LINE_COPY_CHECK));
     const resources=await f.rpc('resources/list'),oldResources=await f.rpc('resources/list',{},'/api/mcp-v1');
     assert.deepEqual(resources.packet.result,oldResources.packet.result);
     const templates=await f.rpc('resources/templates/list');
     assert.deepEqual(templates.packet.result.resourceTemplates,V2_MCP_CONTRACT.resourceTemplates);
     const bootstrap=await f.rpc('tools/call',{name:'compile_onepage_job',arguments:{brand:'pawfecthouse'}});
     assert.equal(bootstrap.packet.result.isError,false);
+    assert.ok(!bootstrap.text.includes(LINE_COPY_CHECK));
     const prepared=JSON.parse(bootstrap.packet.result.content[0].text);
     assert.equal(prepared.executionStarted,false);assert.equal(prepared.jobCreated,false);assert.equal(prepared.rulesLoaded,false);
     assert.equal(prepared.nextAction.tool,'onepage_start');
