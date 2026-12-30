@@ -3,6 +3,48 @@ import {strict as assert} from "node:assert";
 import {scanOnepageEoStore,resolveOnepagePdpProductType} from "../uid-eo-store-scanner.ts";
 import {auditOnepageEoPixels,trustedEoImageUrl,analyzeEoImageBytes} from "../uid-eo-pixel-audit.ts";
 import {listEoLibrary,submitEoCandidate,approveEoReference,validEoReferencePage} from "../uid-eo-reference-library.ts";
+import {v1SoulPrisePacket, v1StoreReferences} from "../uid-onepage-soulprise.ts";
+import {evaluateOnepageEoStoreReferences} from "../supabase/functions/_shared/onepage-eo-store-reference.ts";
+
+test("SoulPrise material direction only accompanies consistent Onepage routes",()=>{
+ const active={brand:"soulprise",branch:"onepage-system"};
+ const base=Object.freeze({resolved:active,creative_quality_contract:{route:active},assets:[{slot:"banner_desktop"}]});
+ const packet=v1SoulPrisePacket(" SoulPrise ",base);
+ assert.ok(packet.onepage_material_direction);
+ assert.equal(packet.assets,base.assets);
+ assert.equal(packet.creative_quality_contract,base.creative_quality_contract);
+ assert.ok(!Object.hasOwn(base,"onepage_material_direction"));
+ for(const brand of ["GiftSoul","PawfectHouse","soulprise-other"]){
+   const foreign={resolved:{...active,brand}};
+   assert.equal(v1SoulPrisePacket(brand,foreign),foreign);
+   assert.equal(v1SoulPrisePacket("SoulPrise",foreign),foreign);
+   const refs={brand,store_origin:"https://example.com",references:[]};
+   assert.deepEqual(v1StoreReferences(refs),evaluateOnepageEoStoreReferences(refs));
+ }
+ for(const invalid of [{},{resolved:{...active,branch:"ldp"}},{...base,brand:{slug:"GiftSoul"},branch:{slug:active.branch}},
+   {...base,creative_quality_contract:{route:{...active,brand:"giftsoul"}}}]){
+   assert.equal(v1SoulPrisePacket("SoulPrise",invalid),invalid);
+ }
+});
+
+test("V1 uses existing reads only and keeps shared scanner output on other routes",async()=>{
+ let reads=0;
+ const fetcher:typeof fetch=async input=>{
+   reads++;
+   return String(input).endsWith(".js")?Response.json({type:"Tote"}):
+     new Response('<img src="/menu.png"><div class="uid-product-content-wrapper"><div class="uid-product-content__banner"><img src="/banner.png"></div></div>',{headers:{"content-type":"text/html"}});
+ };
+ for(const [brand,host] of Object.entries({pawfecthouse:"pawfecthouse.com",giftsoul:"giftsoul.co",soulprise:"soulprise.co"})){
+   const origin='https://'+host;
+   const request={brand,product_type:"Tote",related_terms:[],seed_product_urls:[origin+"/products/test"],limit:1,inspect_pixels:false};
+   const shared=await scanOnepageEoStore(request,fetcher);
+   const v1=await scanOnepageEoStore(request,fetcher,{v1Materials:true});
+   assert.deepEqual(shared.candidates[0].image_urls,[origin+"/menu.png",origin+"/banner.png"]);
+   if(brand!=="soulprise")assert.deepEqual(v1,shared);
+   else assert.deepEqual(v1.candidates[0].image_urls,[origin+"/banner.png"]);
+ }
+ assert.equal(reads,12);
+});
 
 test("live bounded scanner uses real product type, HTML section markers, actual image bytes and never approves",async()=>{
  const png=Buffer.from("iVBORw0KGgoAAAANSUhEUgAAABQAAAAUCAIAAAAC64paAAAAHUlEQVR4nGOsiDBnIBcwka1zVPOo5lHNo5qpohkAR+4BL9gQjwEAAAAASUVORK5CYII=","base64");

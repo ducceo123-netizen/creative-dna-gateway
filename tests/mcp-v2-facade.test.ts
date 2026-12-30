@@ -59,9 +59,18 @@ test('V1 fixed plugin receives banner direction outside the compiler packet, onl
     assert.deepEqual(job.content[1],V1_BANNER_GUIDANCE);
     assert.deepEqual(job.content[2],LINE_COPY_GUIDANCE);
     assert.deepEqual(job.content[3],MATERIALS_HANDOFF);
+    const soulPacket=JSON.parse(job.content[0].text), style=soulPacket.onepage_material_direction;
+    assert.equal(Object.keys(soulPacket)[0],"onepage_material_direction");
+    assert.deepEqual(soulPacket.creative_quality_contract,compiled.creative_quality_contract);
+    assert.match(style.occasion_icon,/four separate/);
+    assert.match(style.style_reference,/#5B1A47.*#F9EFF6/);
+    assert.match(style.photography,/human gesture/);
+    assert.match(style.banner,/line promise/);
+    assert.match(style.review,/EO_VISUAL_PARITY_UNVERIFIED/);
     const collection=await call('compile_onepage_job',{brand,source_type:'collection'});
     assert.equal(JSON.parse(collection.content[0].text).line_copy_review.instruction,LINE_COPY_GUIDANCE.text);
     assert.equal(collection.content.filter((x:any)=>x.text.includes(LINE_COPY_CHECK)).length,1);
+    assert.deepEqual(JSON.parse(collection.content[0].text).onepage_material_direction,style);
     const scope=await call('evaluate_onepage_product_type_scope',{brand,requested_product_type:'Journal',
       scan_complete:true,has_more_pages:false,products:[{id:'1',title:'Travel',product_type:'Journal',url:'https://store.example/products/travel'}]});
     assert.deepEqual(scope.content[1],LINE_COPY_GUIDANCE);
@@ -69,13 +78,80 @@ test('V1 fixed plugin receives banner direction outside the compiler packet, onl
     assert.equal(template.content[1].text,LINE_COPY_CHECK);
     assert.match(job.content[1].text,/Never shrink title/);
     assert.deepEqual((await call('get_onepage_quality_playbook',{brand:'SoulPrise'})).content[1],V1_BANNER_GUIDANCE);
+    for(const name of ['PawfectHouse','GiftSoul','SoulPrise']){
+      const pack=await call('get_onepage_quality_playbook',{brand:name});
+      assert.equal(pack.content.some((block:any)=>block.text.includes(style.style_reference)),name==='SoulPrise');
+      assert.deepEqual(JSON.parse(pack.content[0].text),pack.structuredContent);
+    }
+    const resolved=await call('resolve_creative_dna',{brand:'SoulPrise',branch});
+    assert.deepEqual(JSON.parse(resolved.content[0].text).onepage_material_direction,style);
+    assert.doesNotMatch(JSON.stringify(template),/onepage_material_direction|#5B1A47/);
     assert.deepEqual((await call('resolve_creative_dna',{brand,branch})).content[1],V1_BANNER_GUIDANCE);
     const other=await call('resolve_creative_dna',{brand,branch:'home-hero'});
     assert.equal(other.isError,false);
     assert.ok(!JSON.stringify(other).includes(V1_BANNER_GUIDANCE.text));
     assert.ok(!JSON.stringify(other).includes(LINE_COPY_CHECK));
     assert.ok(!JSON.stringify(other).includes(MATERIALS_HANDOFF.text));
+    assert.ok(!JSON.stringify(other).includes('onepage_material_direction'));
+    const mismatch=await call('compile_onepage_job',{brand:'GiftSoul'});
+    assert.equal(mismatch.isError,true);
+    assert.ok(!JSON.stringify(mismatch).includes('onepage_material_direction'));
   }finally{globalThis.fetch=originalFetch;await f.close();}
+});
+
+test('V1 SoulPrise scans section references and rejects other stores through the installed tool names',async()=>{
+  const f=await setup(undefined,false), originalFetch=globalThis.fetch;
+  const origin='https://soulprise.co',page=origin+'/products/tote';
+  const html='<img src="/soldout.png"><div class="uid-product-content-wrapper">'+
+    '<div class="uid-product-content__banner"><img src="/hero.webp"></div>'+
+    '<div class="uid-product-content__benefits">Why you’ll love it<img src="/benefit.webp"></div>'+
+    '<div class="uid-product-content__details">Product Details<img src="/detail.png"></div>'+
+    '<div class="uid-product-occasions"><img src="/moment.png"><div class="uid-occasions-items">'+
+    ['https://pawfecthouse.com/foreign.png','/legacy.svg','/a.png','/b.webp'].map(src=>
+      '<div class="uid-occasions__content-image"><picture><img src="'+src+'"></picture></div>').join('')+'</div></div></div>';
+  const resolver={brand:{slug:'soulprise'},branch:{slug:'onepage-system'},brand_dna:{slug:'soulprise-dna',content_md:'Synthetic brand fixture.'}};
+  const compiled={resolved:{brand:'soulprise',branch:'onepage-system'},creative_quality_contract:{source_hashes:await sourceHashes(resolver),rules:[]}};
+  globalThis.fetch=async(input,init)=>{
+    const url=String(input);
+    if(url.startsWith(f.origin+'/'))return originalFetch(input,init);
+    if(url===page+'.js')return Response.json({type:'Tote'});
+    if(url===page)return new Response(html,{headers:{'content-type':'text/html'}});
+    if(url.startsWith(origin+'/search/'))return Response.json({products:[]});
+    const request=JSON.parse(String(init?.body));
+    return Response.json(request.action==='resolve'?resolver:compiled);
+  };
+  try{
+    const call=async(name:string,args:object)=>(await f.rpc('tools/call',{name,arguments:args})).packet.result;
+    const args={brand:'soulprise',product_type:'Tote',related_terms:[],seed_product_urls:[page],limit:1,inspect_pixels:false};
+    const scan=await call('scan_onepage_eo_store',args);
+    const row=scan.structuredContent.candidates[0];
+    assert.equal(row.markers.occasion,true);
+    assert.deepEqual(row.image_urls,['/hero.webp','/benefit.webp','/detail.png','/moment.png'].map(x=>origin+x));
+    assert.deepEqual(row.occasion_icon_candidates,[origin+'/a.png',origin+'/b.webp']);
+    assert.equal(row.approval_status,'DISCOVERED_NOT_APPROVED');
+    const job=await call('compile_onepage_job',{brand:'SoulPrise',product_line:'Tote',source_url:page});
+    const sample=JSON.parse(job.content[0].text).eo_reference_intelligence.scan_candidates[0];
+    assert.deepEqual(sample.occasion_icon_candidates,row.occasion_icon_candidates);
+    assert.deepEqual(sample.image_urls,row.image_urls);
+    const note='Synthetic inspection fixture for route validation.';
+    const references=row.occasion_icon_candidates.map((image_url:string)=>({image_url,page_url:page,
+      inspected_full_size:true,inspected_mobile_size:true,image_is_actual_store_icon:true,stroke_note:note,badge_note:note,palette_note:note}));
+    const check=(overrides:object)=>call('evaluate_onepage_eo_store_references',{brand:'SoulPrise',store_origin:origin,references,...overrides});
+    const valid=(await check({})).structuredContent;
+    assert.equal(valid.status,'REFERENCE_REPORTED_REQUIRES_HOST_PIXEL_QA');
+    assert.equal(valid.can_certify_visual_parity,false);
+    const wrong='https://pawfecthouse.com';
+    for(const args of [
+      {store_origin:wrong,references:references.map((r:any)=>({...r,page_url:wrong+'/products/tote'}))},
+      {references:[references[0],{...references[1],image_url:wrong+'/b.png'}]},
+      {references:[references[0],{...references[1],image_url:origin+'/a.png?width=80'}]},
+      {references:[references[0],{...references[1],image_url:origin+'/care.svg'}]},
+    ]){
+      const invalid=await check(args);
+      assert.equal(invalid.isError,true);
+      assert.equal(invalid.structuredContent.status,'REFERENCE_UNVERIFIED');
+    }
+  } finally {globalThis.fetch=originalFetch;await f.close();}
 });
 
 test('V1 exposes real supplied folder and ZIP links separately only for the current completed Onepage',async()=>{

@@ -15,6 +15,7 @@ import { evaluateOnepageBannerQc, ONEPAGE_BANNER_QC_DESCRIPTION, ONEPAGE_BANNER_
 import { V1_BANNER_GUIDANCE, v1BannerReview } from "./uid-onepage-banner-review.ts";
 import { LINE_COPY_CHECK, LINE_COPY_GUIDANCE, v1OnepageCopy } from "./uid-onepage-line-copy.ts";
 import { MATERIALS_HANDOFF, v1MaterialsHandoff } from "./uid-onepage-materials.ts";
+import { soulPrisePlaybookNote, v1SoulPrisePacket, v1StoreReferences } from "./uid-onepage-soulprise.ts";
 import {isRetiredLdpDemo} from './uid-ldp-retired-demos.ts';
 import {registerHostedReviews} from './uid-hosted-review.ts';
 import { attachHomeIconContract } from "./supabase/functions/_shared/home-icon.ts";
@@ -256,7 +257,7 @@ export async function submitTrainingFeedback(brand:string, branch:string, feedba
   return response;
 }
 
-export async function compileOnepageJob(brand:string, source_url?:string, source_type?:string, theme?:string, research?:unknown, product_line?:string, memberAuthorization?:string|null) {
+export async function compileOnepageJob(brand:string, source_url?:string, source_type?:string, theme?:string, research?:unknown, product_line?:string, memberAuthorization?:string|null, v1Materials=false) {
  const validated=validateResolveInput(brand,"onepage-system");
  const response=await gatewayJson(COMPILE_ONEPAGE_URL,{method:"POST",cache:"no-store",headers:{"Content-Type":"application/json","User-Agent":"Creative-DNA-Gateway/1.0"},body:JSON.stringify({brand:validated.brand,source_url,source_type,theme,research})}, { operation:"compile", timeoutMs:GATEWAY_TIMEOUTS.compile, readOnly:true });
  let data = response.data;
@@ -292,7 +293,7 @@ export async function compileOnepageJob(brand:string, source_url?:string, source
    try{
      const scan=await scanOnepageEoStore({brand:slug as "pawfecthouse"|"giftsoul"|"soulprise",
        product_type:line,related_terms:[],seed_product_urls:source_url?[source_url]:[],
-       limit:2,inspect_pixels:false});
+       limit:2,inspect_pixels:false},fetch,{v1Materials});
      const library=await listEoLibrary(slug,memberAuthorization);
      const candidates:any[]=[];
      if(library.status==="APPROVED_LIBRARY_READ")for(const row of library.references){
@@ -314,7 +315,8 @@ export async function compileOnepageJob(brand:string, source_url?:string, source
        scan_complete:false,candidates});
      output.eo_reference_intelligence={schema_version:"uid-onepage-eo-reference-intelligence/2026-11-21.v1",
        product_type_resolution:sourceTypeResolution,scan_status:scan.status,scan_candidates:scan.candidates.map(x=>({page_url:x.page_url,product_type:x.product_type,
-         onepage_evidence:x.onepage_evidence,image_urls:x.image_urls.slice(0,4),approval_status:x.approval_status})),
+         onepage_evidence:x.onepage_evidence,image_urls:x.image_urls.slice(0,4),approval_status:x.approval_status,
+         ...(x.occasion_icon_candidates?.length?{occasion_icon_candidates:x.occasion_icon_candidates}:{})})),
        shared_library_status:library.status,ranked_references:"ranked_references" in pack?pack.ranked_references:[],
        quality_bar:"quality_bar" in pack?pack.quality_bar:{},
        copying_allowed:false,reference_is_quality_bar_not_creative_template:true,
@@ -968,7 +970,8 @@ export function createMcpServer(requestAuthorization?: string | null, options: {
     inputSchema: { brand:z.enum(["PawfectHouse","GiftSoul","SoulPrise"]) },
   }), async ({brand})=>{
     const result=getOnepagePortableQualityPack(brand);
-    return withUidProgress({content:[{type:"text",text:JSON.stringify(result)}, ...(options.onepageV2 ? [] : [V1_BANNER_GUIDANCE, LINE_COPY_GUIDANCE])],structuredContent:result},"template");
+    return withUidProgress({content:[{type:"text",text:JSON.stringify(result)}, ...(options.onepageV2 ? [] : [V1_BANNER_GUIDANCE, LINE_COPY_GUIDANCE]),
+      ...(!options.onepageV2 && brand==="SoulPrise" ? [soulPrisePlaybookNote] : [])],structuredContent:result},"template");
   });
 
   server.registerTool("get_onepage_ui_template", uidProgressTool("get_onepage_ui_template", {
@@ -1029,7 +1032,7 @@ export function createMcpServer(requestAuthorization?: string | null, options: {
       seed_product_urls:z.array(z.string().url()).max(12).optional(),limit:z.number().int().min(1).max(12).optional(),
       inspect_pixels:z.boolean().optional()}
   }),async(input)=>{
-    const result=await scanOnepageEoStore(input);
+    const result=await scanOnepageEoStore(input,fetch,{v1Materials:!options.onepageV2});
     return withUidProgress({content:[{type:"text",text:JSON.stringify(result)}],structuredContent:result,
       isError:result.status==="INVALID_INPUT"},"research");
   });
@@ -1155,7 +1158,7 @@ export function createMcpServer(requestAuthorization?: string | null, options: {
         inspected_full_size:z.boolean(),inspected_mobile_size:z.boolean(),image_is_actual_store_icon:z.boolean(),
         stroke_note:z.string().min(20),badge_note:z.string().min(20),palette_note:z.string().min(20)}).strict()).min(2).max(12)}
   }),async(input)=>{
-    const result=evaluateOnepageEoStoreReferences(input);
+    const result=options.onepageV2 ? evaluateOnepageEoStoreReferences(input) : v1StoreReferences(input);
     return withUidProgress({content:[{type:"text",text:JSON.stringify(result)}],
       structuredContent:result,isError:result.status==="REFERENCE_UNVERIFIED"},"research");
   });
@@ -1236,7 +1239,7 @@ export function createMcpServer(requestAuthorization?: string | null, options: {
         const upstream = await resolveCreativeDna(brand, branch,{source_url,source_type,research});
         const onepage = upstream.data?.branch?.slug === "onepage-system" || upstream.data?.resolved?.branch === "onepage-system";
         const v1 = !options.onepageV2 && upstream.ok && onepage;
-        const data = v1 ? v1OnepageCopy(upstream.data, {source_url,source_type,research}) : upstream.data;
+        const data = v1 ? v1SoulPrisePacket(brand, v1OnepageCopy(upstream.data, {source_url,source_type,research})) : upstream.data;
         const text = typeof data === "string" ? data : JSON.stringify(data);
         return withUidProgress({
           content: [
@@ -1272,8 +1275,8 @@ export function createMcpServer(requestAuthorization?: string | null, options: {
   }),async({brand,source_url,source_type,theme,research,product_line})=>{
     if(options.onepageV2)return legacyOnepageBootstrap({brand,source_url,source_type,theme,research,product_line});
     try {
-      const u=await compileOnepageJob(brand,source_url,source_type,theme,research,product_line,requestAuthorization);
-      const data = u.ok ? v1OnepageCopy(u.data, {source_url,source_type,theme,research,product_line}) : u.data;
+      const u=await compileOnepageJob(brand,source_url,source_type,theme,research,product_line,requestAuthorization,true);
+      const data = u.ok ? v1SoulPrisePacket(brand, v1OnepageCopy(u.data, {source_url,source_type,theme,research,product_line})) : u.data;
       return withUidProgress({content:[{type:"text",text:JSON.stringify(data)},
         ...(u.ok ? [V1_BANNER_GUIDANCE] : []),
         ...(u.ok && !data.line_copy_review ? [LINE_COPY_GUIDANCE] : []),

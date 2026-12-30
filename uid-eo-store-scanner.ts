@@ -1,5 +1,6 @@
 import {readBoundedReferenceBytes} from "./supabase/functions/_shared/private-reference-access.ts";
 import {auditOnepageEoPixels,trustedEoImageUrl} from "./uid-eo-pixel-audit.ts";
+import {soulPriseImage} from "./uid-onepage-soulprise.ts";
 export const EO_STORE_SCAN_VERSION="uid-eo-store-scan/2026-11-21.v1";
 export const EO_STORE_SCAN_DESCRIPTION="Gateway performs a bounded LIVE scan of public product pages on one of the three verified UID brands, obtains Shopify product_type and real PDP section/image evidence, and decodes selected source image pixels. NEVER mark live pages EO-approved automatically. Does not replace the exact-product-type SKU inventory scan, and does not require Studio.";
 const domains={pawfecthouse:"pawfecthouse.com",giftsoul:"giftsoul.co",soulprise:"soulprise.co"} as const;
@@ -57,10 +58,8 @@ const found=(text:string,host:string)=>{
  }catch{for(const m of text.matchAll(/href=["']([^"']*\/products\/[a-z0-9-]+(?:\?[^"']*)?)["']/gi))links.push(m[1]);}
  return [...new Set(links.map(x=>safeProduct(host,x)).filter((x):x is string=>!!x))];
 };
-const imagesFromHtml=(html:string,host:string)=>{
+const sectionImages=(scope:string,host:string)=>{
  const urls:string[]=[];
- const start=html.search(/why\s+you(?:'|’|&#39;)?ll\s+love\s+it/i);
- const scope=start>=0?html.slice(Math.max(0,start-45000),start+150000):html.slice(0,110000);
  for(const m of scope.matchAll(/<img\b[^>]*>/gi)){
    const tag=m[0];const x=tag.match(/(?:data-src|src|data-original)=["']([^"']+)["']/i);
    if(x)urls.push(x[1]);else {
@@ -70,7 +69,32 @@ const imagesFromHtml=(html:string,host:string)=>{
  }
  return [...new Set(urls.map(x=>safeImage(host,x)).filter((x):x is string=>!!x))].slice(0,12);
 };
-export async function scanOnepageEoStore(raw:unknown,fetcher:typeof fetch=fetch){
+const imagesFromHtml=(html:string,host:string)=>{
+ const start=html.search(/why\s+you(?:'|’|&#39;)?ll\s+love\s+it/i);
+ const scope=start>=0?html.slice(Math.max(0,start-45000),start+150000):html.slice(0,110000);
+ return sectionImages(scope,host);
+};
+
+// Use the same HTML read. A store's navigation, sold-out badges and GTK
+// checkmarks are not Onepage photo or Occasion icon references.
+function soulPriseCandidates(html:string){
+ const start=html.indexOf("uid-product-content-wrapper");
+ const scope=start<0?"":html.slice(start,start+180000);
+ const images=(section:string)=>sectionImages(section,domains.soulprise)
+   .filter(url=>soulPriseImage(url)&&!/\.svg(?:\?|$)/i.test(url));
+ const sections=scope.split(/\b(uid-product-content__\w+|uid-product-occasions|uid-occasions-items|uid-occasions__content-(?:image|paragh))\b/i,80);
+ const photos:string[]=[], icons:string[]=[];
+ for(let i=1;i+1<sections.length;i+=2){
+   const role=sections[i].toLowerCase();
+   const isIcon=role==="uid-occasions__content-image";
+   if(!isIcon&&!/^(?:uid-product-content__(?:banner|benefits|details)|uid-product-occasions)$/.test(role))continue;
+   const targets=isIcon?icons:photos;
+   const [src]=images(sections[i+1]);
+   if(src&&targets.length<4&&!icons.includes(src)&&!photos.includes(src))targets.push(src);
+ }
+ return {image_urls:photos,occasion_icon_candidates:icons};
+}
+export async function scanOnepageEoStore(raw:unknown,fetcher:typeof fetch=fetch,options:{v1Materials?:boolean}={}){
  const b={schema_version:EO_STORE_SCAN_VERSION,approved:false,studio_dependency:false};
  const q=raw as Input;
  if(!q||!q.brand||!(q.brand in domains)||typeof q.product_type!=="string"||!q.product_type.trim()||
@@ -112,9 +136,12 @@ export async function scanOnepageEoStore(raw:unknown,fetcher:typeof fetch=fetch)
        faqs:/\bFAQs\b/i.test(html),
        occasion:/\bOccasion\b/i.test(html)};
      if(!title)title=(html.match(/<title[^>]*>([\s\S]*?)<\/title>/i)?.[1]||"").replace(/<[^>]+>/g," ").slice(0,160);
+     const soulMaterials=options.v1Materials&&q.brand==="soulprise";
+     if(soulMaterials&&html.includes("uid-product-occasions"))markers.occasion=true;
+     const media=soulMaterials?soulPriseCandidates(html):{image_urls:imagesFromHtml(html,host)};
      candidates.push({brand:q.brand,page_url,product_type:type,title,markers,
        onepage_evidence:markers.benefits&&markers.details?"SECTION_MARKERS_FOUND":"ONEPAGE_NOT_VERIFIED",
-       image_urls:imagesFromHtml(html,host),approval_status:"DISCOVERED_NOT_APPROVED",
+       ...media,approval_status:"DISCOVERED_NOT_APPROVED",
        source:"LIVE_PUBLIC_PDP_AND_SHOPIFY_JSON"});
    }catch(e){errors.push("PDP_FETCH_ERROR:"+handle);}
  }
