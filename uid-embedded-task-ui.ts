@@ -12,12 +12,16 @@ export const UID_EMBEDDED_UI_HTML=String.raw`<!doctype html><html lang="vi"><hea
 (function(){
 const $=id=>document.getElementById(id);
 let state={},busy=false,prepared="";
-const safeUrl=x=>{try{const u=new URL(x);return u.protocol==="https:"?u.href:null}catch{return null}};
+const safeUrl=x=>{try{const u=new URL(x);return u.protocol==="https:"&&!u.username&&!u.password?u.href:null}catch{return null}};
 const setStatus=t=>{$("status").textContent=t};
 const setBusy=v=>{busy=v;document.querySelectorAll("button").forEach(b=>{if(b.id!=="copy")b.disabled=v})};
 function unwrap(x){return x?.structuredContent||x?.toolResult?.structuredContent||x?.toolOutput?.structuredContent||x?.toolOutput||x||{}}
 function use(output){
  state=unwrap(output);
+ if(state.materials_handoff&&state.review_context?.binding==="task-version"){
+   const {task_id,content_version,branch}=state.review_context;
+   state={...state,task_id,content_version,branch};
+ }
  const stage=state.stage||"launcher";
 
  const materials=["content_approval","asset_review","packaging","complete"].includes(stage);
@@ -38,9 +42,11 @@ function use(output){
    $("revise").disabled=!hasIdentity;
    $("package").disabled=!hasIdentity||state.workflow_state?.status==="blocked"||state.workflow_state?.status==="failed"||state.workflow_state?.status==="in_progress";
    const links=Array.isArray(state.result_links)?state.result_links:[];
-   const previews=links.filter(x=>x&&safeUrl(x.url)&&/preview|html|overall|review/i.test(String(x.label||"")+" "+x.url));
+   const packages=stage==="complete"&&hasIdentity&&Array.isArray(state.materials_handoff?.links)
+     ?state.materials_handoff.links.filter(x=>x&&safeUrl(x.url)&&links.some(y=>y?.url===x.url)):[];
+   const previews=links.filter(x=>x&&safeUrl(x.url)&&!packages.some(y=>y.url===x.url)&&/preview|html|overall|review/i.test(String(x.label||"")+" "+new URL(x.url).pathname));
    $("previewLinks").replaceChildren();
-   for(const entry of previews){const a=document.createElement("a");a.href=safeUrl(entry.url);a.textContent=String(entry.label||"Mở HTML preview");a.target="_blank";a.rel="noopener noreferrer";a.style.display="block";a.style.margin="8px 0";$("previewLinks").append(a)}
+   for(const entry of [...packages,...previews]){const a=document.createElement("a");a.href=safeUrl(entry.url);a.textContent=String(entry.label||"Mở HTML preview");a.target="_blank";a.rel="noopener noreferrer";a.style.display="block";a.style.margin="8px 0";$("previewLinks").append(a)}
    if(materials&&!previews.length){const p=document.createElement("p");p.textContent="Chưa có HTML preview được xác minh. Yêu cầu tạo preview từ assets thật, đúng task/version."; $("previewLinks").append(p)}
  }
 }
@@ -74,7 +80,8 @@ function boundCommand(action,note=""){
  if(typeof id!=="string"||!id.trim()||typeof version!=="string"||!version.trim())return setStatus("Thiếu task/version: không thể gửi lệnh.");
  const heading="UID Brands task "+id+" / version "+version+" / branch "+String(branch||"unverified")+". Xác minh đúng kết quả hiện tại trước khi thao tác; không lặp lệnh đã hoàn thành.\n";
  const commands={approve:"Anh chốt content này. Đi thẳng sang gen materials, không hỏi duyệt thêm. Khi done trả HTML overall preview có feedback chọn ngay trên trang, cùng assets thực tế.",revise:"Chỉnh riêng content theo góp ý: "+note+". Giữ phần khác không đổi.",package:"Kiểm tra QC thực tế, và đóng gói assets đúng task/version, xác minh ZIP/CRC trước khi trả. Nếu chưa đủ điều kiện, báo blocker; không khẳng định đã xong."};
- send(heading+commands[action]);
+ const delivery=action==="package"&&state.materials_handoff?" Sau khi đóng gói và kiểm tra xong, gửi link mở thư mục materials đúng phiên bản cùng ZIP và HTML preview trong cùng tin nhắn. Nếu chỉ tải được ZIP, ghi rõ tên thư mục bên trong.":"";
+ send(heading+commands[action]+delivery);
 }
 $("approve").onclick=()=>boundCommand("approve");
 $("revise").onclick=()=>{const note=$("note").value.trim();if(!note)return setStatus("Nhập góp ý content trước.");boundCommand("revise",note)};

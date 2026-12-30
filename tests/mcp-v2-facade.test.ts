@@ -12,6 +12,9 @@ import { ONEPAGE_BANNER_QC_FLAGS } from '../supabase/functions/_shared/onepage-b
 import { sourceHashes } from '../supabase/functions/_shared/creative-quality.ts';
 import { V1_BANNER_GUIDANCE } from '../uid-onepage-banner-review.ts';
 import { LINE_COPY_CHECK, LINE_COPY_GUIDANCE } from '../uid-onepage-line-copy.ts';
+import { MATERIALS_HANDOFF } from '../uid-onepage-materials.ts';
+import { UID_EMBEDDED_UI_HTML } from '../uid-embedded-task-ui.ts';
+import { runInNewContext } from 'node:vm';
 
 // Exercise the same bundled CJS runtime deployed on V1. Its existing source
 // cannot be imported directly as ESM due to an unrelated legacy TDZ declaration.
@@ -55,6 +58,7 @@ test('V1 fixed plugin receives banner direction outside the compiler packet, onl
     assert.ok(!job.content[0].text.includes(V1_BANNER_GUIDANCE.text));
     assert.deepEqual(job.content[1],V1_BANNER_GUIDANCE);
     assert.deepEqual(job.content[2],LINE_COPY_GUIDANCE);
+    assert.deepEqual(job.content[3],MATERIALS_HANDOFF);
     const collection=await call('compile_onepage_job',{brand,source_type:'collection'});
     assert.equal(JSON.parse(collection.content[0].text).line_copy_review.instruction,LINE_COPY_GUIDANCE.text);
     assert.equal(collection.content.filter((x:any)=>x.text.includes(LINE_COPY_CHECK)).length,1);
@@ -70,7 +74,60 @@ test('V1 fixed plugin receives banner direction outside the compiler packet, onl
     assert.equal(other.isError,false);
     assert.ok(!JSON.stringify(other).includes(V1_BANNER_GUIDANCE.text));
     assert.ok(!JSON.stringify(other).includes(LINE_COPY_CHECK));
+    assert.ok(!JSON.stringify(other).includes(MATERIALS_HANDOFF.text));
   }finally{globalThis.fetch=originalFetch;await f.close();}
+});
+
+test('V1 exposes real supplied folder and ZIP links separately only for the current completed Onepage',async()=>{
+  const f=await setup(undefined,false);
+  const folder={label:'Mở thư mục materials',url:'https://example.org/folders/actual'};
+  const zip={label:'Tải ZIP',url:'https://example.org/final.zip'};
+  const preview={label:'HTML preview',url:'https://example.org/review/index.html'};
+  const bound={branch:'onepage-system',task_id:'test-task',content_version:'r2',stage:'complete',result_links:[preview,folder,zip]};
+  try{
+    for(const name of ['show_uid_brands_review','get_uid_brands_native_workflow']){
+      const call=async(args:object)=>(await f.rpc('tools/call',{name,arguments:args})).packet.result;
+      const done=await call(bound), handoff=done.structuredContent.materials_handoff;
+      assert.equal(handoff.verified_by_gateway,false);
+      assert.deepEqual(handoff.links,[folder,zip]);
+      assert.deepEqual(done.structuredContent.result_links,bound.result_links);
+      assert.ok(done.content.some((x:any)=>x.text.includes('[Mở thư mục materials](<'+folder.url+'>)')));
+      if(name==='show_uid_brands_review'){
+        const nodes:Record<string,any>={}, anchors:any[]=[];
+        const document={
+          getElementById:(id:string)=>nodes[id]??={classList:{toggle(){},add(){}},replaceChildren(){anchors.length=0},append(node:any){anchors.push(node)}},
+          createElement:(tag:string)=>({tag,style:{}}),querySelectorAll:()=>[],
+        };
+        let update:any, prompt='';
+        const window={openai:{toolOutput:done.structuredContent,sendFollowUpMessage:(args:any)=>{prompt=args.prompt}},
+          addEventListener:(_:string,fn:any)=>{update=fn}};
+        runInNewContext(UID_EMBEDDED_UI_HTML.split('<script>')[1].split('</script>')[0],{document,window,URL});
+        assert.deepEqual(anchors.map(x=>x.href),[folder.url,zip.url,preview.url]);
+        assert.equal(anchors[0].textContent,folder.label);
+        assert.equal(prompt,'');
+        const next=(await call({...bound,stage:'packaging',content_version:'r3',result_links:[preview]})).structuredContent;
+        update({detail:{globals:{toolOutput:next}}});
+        assert.deepEqual(anchors.map(x=>x.href),[preview.url]);
+        assert.equal(nodes.package.disabled,false);
+        nodes.package.onclick();
+        assert.match(prompt,/version r3.*onepage-system/);
+        assert.match(prompt,/ZIP\/CRC.*mở thư mục materials/);
+      }
+      const noFolder=await call({...bound,result_links:[preview,zip]});
+      assert.deepEqual(noFolder.structuredContent.materials_handoff.links,[zip]);
+      assert.ok(!JSON.stringify(noFolder).includes('[Mở thư mục materials]('));
+      const mislabeled=await call({...bound,result_links:[{...folder,url:zip.url}]});
+      assert.deepEqual(mislabeled.structuredContent.materials_handoff.links,[zip]);
+      const prepare=await call({...bound,stage:'packaging'});
+      assert.deepEqual(prepare.structuredContent.materials_handoff.links,[]);
+      assert.ok(prepare.content.some((x:any)=>x.text.includes(MATERIALS_HANDOFF.text)));
+      const unbound=await call({...bound,task_id:undefined});
+      assert.deepEqual(unbound.structuredContent.materials_handoff.links,[]);
+      for(const extra of [{branch:'ldp'},{stage:'content_approval'},{workflow_state:{status:'blocked'}},{workflow_state:{status:'in_progress'}}]){
+        assert.equal((await call({...bound,...extra})).structuredContent.materials_handoff,undefined);
+      }
+    }
+  }finally{await f.close();}
 });
 
 test('V1 distinguishes a balanced banner, incomplete evidence and actual viewport defects',async()=>{
@@ -158,6 +215,8 @@ test('combined discovery preserves all25 V1 capabilities and advertises17 V2 too
     assert.match(old.packet.result.instructions,/Before Onepage packaging, refresh compile_onepage_job/);
     assert.ok(old.packet.result.instructions.includes(LINE_COPY_CHECK));
     assert.ok(!init.packet.result.instructions.includes(LINE_COPY_CHECK));
+    assert.ok(old.packet.result.instructions.includes(MATERIALS_HANDOFF.text));
+    assert.ok(!init.packet.result.instructions.includes(MATERIALS_HANDOFF.text));
     const resources=await f.rpc('resources/list'),oldResources=await f.rpc('resources/list',{},'/api/mcp-v1');
     assert.deepEqual(resources.packet.result,oldResources.packet.result);
     const templates=await f.rpc('resources/templates/list');
